@@ -142,13 +142,24 @@
       <div class="actions export-actions">
         <button type="button" class="quiet" id="cancel-export" data-i18n="cancel">Cancel</button>
         <button class="primary" type="submit" id="download-export" data-i18n="download" disabled>Download ZIP</button>
-        <button class="quiet" type="submit" id="view-dataset-counts" data-i18n="viewDatasetCounts" disabled>View digit counts</button>
+        <button class="quiet" type="submit" id="browse-dataset" data-i18n="browseSamples" disabled>Browse samples</button>
       </div>
       <p class="feedback" id="export-status" role="status"></p>
       <p class="export-countdown" id="export-countdown" role="timer" aria-label="Time until you can export again" data-i18n-label="exportTimeRemaining" dir="ltr" hidden></p>
-      <section id="dataset-count-panel" aria-labelledby="dataset-count-title" hidden>
-        <h3 id="dataset-count-title" data-i18n="datasetCountTitle">Submissions per digit · All users</h3>
-        <ul class="personal-counts" id="dataset-counts" role="list"></ul>
+      <section id="dataset-browser" class="dataset-browser" aria-labelledby="dataset-browser-title" hidden>
+        <div class="section-head">
+          <h3 id="dataset-browser-title" data-i18n="digitFolders">Digit folders</h3>
+          <span id="sample-folder-total" class="folder-total" data-i18n-label="folderSampleCount" aria-label="Samples in this folder" hidden></span>
+          <button type="button" class="text-button" id="back-to-folders" data-i18n="digitFolders" hidden>Digit folders</button>
+        </div>
+        <div id="sample-folders" class="sample-folders"></div>
+        <ul id="sample-gallery" class="sample-gallery" role="list" hidden></ul>
+        <p id="sample-empty" data-i18n="emptyFolder" hidden>This folder is empty.</p>
+        <div id="sample-pages" class="actions sample-pages" hidden>
+          <button type="button" id="previous-sample-page" class="quiet" data-i18n="previousPage">Previous</button>
+          <span id="sample-page-number" dir="ltr"></span>
+          <button type="button" id="next-sample-page" class="quiet" data-i18n="nextPage">Next</button>
+        </div>
       </section>
     </form>
   </dialog>

@@ -24,6 +24,7 @@ let checkingExport = false;
 let exportCheckFailed = false;
 let exportCooldownUntil = 0;
 let exportCooldownTimer;
+let galleryPage;
 let latestRequest = 0;
 
 function translate(key, digit) {
@@ -444,7 +445,8 @@ function updateExportControls() {
   const locked = remaining > 0;
   const disabled = exporting || checkingExport || exportCheckFailed || locked;
   byId('download-export').disabled = disabled;
-  byId('view-dataset-counts').disabled = disabled;
+  byId('browse-dataset').disabled = disabled;
+  byId('dataset-browser').inert = disabled;
   byId('key').disabled = disabled;
   byId('cancel-export').disabled = exporting;
   const countdown = byId('export-countdown');
@@ -499,12 +501,110 @@ byId('cancel-export').addEventListener('click', () => exportDialog.close());
 exportDialog.addEventListener('cancel', event => { if (exporting) event.preventDefault(); });
 exportDialog.addEventListener('close', () => {
   byId('key').value = '';
-  byId('dataset-count-panel').hidden = true;
-  showDigitCounts(byId('dataset-counts'), null);
+  clearSampleBrowser();
   updateExportControls();
 });
-byId('export-form').addEventListener('submit', async event => {
-  event.preventDefault();
+byId('key').addEventListener('input', clearSampleBrowser);
+
+function clearSampleBrowser() {
+  byId('dataset-browser').hidden = true;
+  byId('sample-folders').replaceChildren();
+  byId('sample-gallery').replaceChildren();
+  galleryPage = undefined;
+}
+
+function showFolders(counts) {
+  galleryPage = undefined;
+  const folders = byId('sample-folders');
+  folders.replaceChildren(...counts.map((count, digit) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    const icon = document.createElement('span');
+    icon.className = 'folder-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    const label = document.createElement('span');
+    label.dataset.digit = digit;
+    setText(label, 'digitLabel');
+    const value = document.createElement('b');
+    value.textContent = count;
+    button.append(icon, label, value);
+    button.addEventListener('click', () => openSamplePage(digit, 1));
+    return button;
+  }));
+  setText(byId('dataset-browser-title'), 'digitFolders');
+  folders.hidden = false;
+  byId('sample-gallery').hidden = true;
+  byId('sample-gallery').replaceChildren();
+  byId('sample-empty').hidden = true;
+  byId('sample-pages').hidden = true;
+  byId('sample-folder-total').hidden = true;
+  byId('back-to-folders').hidden = true;
+  byId('dataset-browser').hidden = false;
+}
+
+function showSamplePage({ digit, samples, total, page, pages }) {
+  galleryPage = { digit, page };
+  const title = byId('dataset-browser-title');
+  title.dataset.digit = digit;
+  setText(title, 'digitLabel');
+  byId('sample-folder-total').textContent = total;
+  byId('sample-folder-total').hidden = false;
+  byId('sample-folders').hidden = true;
+  byId('back-to-folders').hidden = false;
+  const gallery = byId('sample-gallery');
+  const dateFormat = new Intl.DateTimeFormat(language, { dateStyle: 'short', timeStyle: 'short' });
+  gallery.replaceChildren(...samples.map(sample => {
+    const item = document.createElement('li');
+    const image = document.createElement('img');
+    image.src = `data:image/png;base64,${sample.image}`;
+    image.alt = translate('digitLabel', digit);
+    const name = document.createElement('bdi');
+    name.textContent = sample.nickname;
+    const time = document.createElement('time');
+    time.dateTime = sample.created;
+    time.textContent = dateFormat.format(new Date(sample.created));
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'text-button sample-delete';
+    setText(remove, 'deleteSample');
+    remove.addEventListener('click', () => {
+      if (window.confirm(translate('confirmSampleDelete'))) openSamplePage(digit, page, sample.id);
+    });
+    item.append(image, name, time, remove);
+    return item;
+  }));
+  gallery.hidden = samples.length === 0;
+  byId('sample-empty').hidden = samples.length > 0;
+  byId('sample-page-number').textContent = `${page} / ${pages}`;
+  byId('sample-pages').hidden = pages <= 1;
+  byId('previous-sample-page').disabled = page <= 1;
+  byId('next-sample-page').disabled = page >= pages;
+}
+
+function openFolders() {
+  return runAdminAction('/api/export/counts', 'loadingSamples', async response => {
+    const { counts } = await response.json();
+    showFolders(counts);
+    status('export-status', '');
+  });
+}
+
+function openSamplePage(digit, page, id) {
+  const query = new URLSearchParams({ digit, page });
+  const path = id ? `/api/export/samples/${id}?${query}` : `/api/export/samples?${query}`;
+  return runAdminAction(path, id ? 'deletingSample' : 'loadingSamples', async response => {
+    const data = await response.json();
+    showSamplePage(data);
+    status('export-status', id ? (data.removed ? 'sampleDeleted' : 'sampleAlreadyRemoved') : '');
+    if (id) refresh();
+  }, id ? 'DELETE' : 'GET');
+}
+
+byId('back-to-folders').addEventListener('click', openFolders);
+byId('previous-sample-page').addEventListener('click', () => openSamplePage(galleryPage.digit, galleryPage.page - 1));
+byId('next-sample-page').addEventListener('click', () => openSamplePage(galleryPage.digit, galleryPage.page + 1));
+
+async function runAdminAction(path, loadingMessage, onSuccess, method = 'GET') {
   if (byId('download-export').disabled) return;
   const key = byId('key');
   if (!key.value.trim()) {
@@ -514,42 +614,44 @@ byId('export-form').addEventListener('submit', async event => {
   }
   exporting = true;
   updateExportControls();
-  const viewingCounts = event.submitter === byId('view-dataset-counts');
-  byId('dataset-count-panel').hidden = true;
-  showDigitCounts(byId('dataset-counts'), null);
-  status('export-status', viewingCounts ? 'loadingDatasetCounts' : 'preparingZip');
+  status('export-status', loadingMessage);
   try {
-    const response = await fetch(viewingCounts ? '/api/export/counts' : '/api/export', {
+    const response = await fetch(path, {
+      method,
       headers: { Authorization: `Bearer ${key.value}` },
       signal: AbortSignal.timeout(30000),
     });
     if (response.status === 429) {
       const seconds = Number(response.headers.get('Retry-After')) || 900;
       exportCooldownUntil = Date.now() + Math.max(seconds, 1) * 1000;
+      clearSampleBrowser();
       return;
     }
+    if (response.status === 401 || response.status === 503) clearSampleBrowser();
     if (!response.ok) throw new Error((await response.json()).code || 'requestFailed');
-    if (viewingCounts) {
-      const { counts } = await response.json();
-      showDigitCounts(byId('dataset-counts'), counts);
-      byId('dataset-count-panel').hidden = false;
-      status('export-status', 'datasetCountsLoaded');
-      return;
-    }
-    const url = URL.createObjectURL(await response.blob());
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'digit-club-dataset.zip';
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    byId('key').value = '';
-    exportDialog.close();
+    await onSuccess(response);
   } catch (error) {
     status('export-status', error.message, true);
   } finally {
     exporting = false;
     updateExportControls();
   }
+}
+
+byId('export-form').addEventListener('submit', event => {
+  event.preventDefault();
+  if (event.submitter === byId('browse-dataset')) {
+    return openFolders();
+  }
+  return runAdminAction('/api/export', 'preparingZip', async response => {
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'digit-club-dataset.zip';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    exportDialog.close();
+  });
 });
 
 loadLanguage();

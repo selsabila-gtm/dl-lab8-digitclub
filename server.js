@@ -26,6 +26,7 @@ db.exec(`
     consent_accepted INTEGER CHECK (consent_accepted = 1)
   );
   CREATE INDEX IF NOT EXISTS samples_by_exact_nickname ON samples(nickname COLLATE BINARY);
+  CREATE INDEX IF NOT EXISTS samples_by_digit_and_date ON samples(digit, created DESC, id DESC);
   CREATE TABLE IF NOT EXISTS export_attempts (
     client TEXT PRIMARY KEY, failures INTEGER NOT NULL, expires INTEGER NOT NULL,
     lockouts INTEGER NOT NULL DEFAULT 0
@@ -282,6 +283,35 @@ function datasetCounts(req, res) {
   return json(res, 200, { counts });
 }
 
+function samplePage(digit, page) {
+  const limit = 24;
+  const total = db.prepare('SELECT count(*) AS count FROM samples WHERE digit = ?').get(digit).count;
+  const pages = Math.max(1, Math.ceil(total / limit));
+  const currentPage = Math.min(page, pages);
+  const rows = db.prepare(`
+    SELECT id, nickname, created, pixels FROM samples WHERE digit = ?
+    ORDER BY created DESC, id DESC LIMIT ? OFFSET ?
+  `).all(digit, limit, (currentPage - 1) * limit);
+  const samples = rows.map(({ id, nickname, created, pixels }) => ({
+    id, nickname, created, image: png(pixels).toString('base64'),
+  }));
+  return { digit, samples, total, page: currentPage, pages };
+}
+
+function manageSamples(req, res, params, id) {
+  if (!canExport(req, res)) return;
+  const label = params.get('digit');
+  const page = Number(params.get('page') ?? 1);
+  if (label === null || !/^[0-9]$/.test(label) || !Number.isSafeInteger(page) || page < 1) {
+    return problem(res, 400, 'invalidDigit', 'Choose a valid digit and page.');
+  }
+  const digit = Number(label);
+  if (id === undefined) return json(res, 200, samplePage(digit, page));
+  if (!/^[\da-f]{32}$/.test(id)) return problem(res, 400, 'invalidSample', 'Invalid sample ID.');
+  const { changes } = db.prepare('DELETE FROM samples WHERE id = ? AND digit = ?').run(id, digit);
+  return json(res, 200, { ...samplePage(digit, page), removed: changes === 1 });
+}
+
 function exportDataset(req, res) {
   if (!canExport(req, res)) return;
   const rows = db.prepare('SELECT id, digit, nickname, hand, consent_accepted, source, created, pixels FROM samples ORDER BY digit, created, id').all();
@@ -322,6 +352,10 @@ createServer(async (req, res) => {
     if (req.method === 'GET' && pathname === '/api/export') return exportDataset(req, res);
     if (req.method === 'GET' && pathname === '/api/export/status') return exportStatus(req, res);
     if (req.method === 'GET' && pathname === '/api/export/counts') return datasetCounts(req, res);
+    if (req.method === 'GET' && pathname === '/api/export/samples') return manageSamples(req, res, searchParams);
+    if (req.method === 'DELETE' && pathname.startsWith('/api/export/samples/')) {
+      return manageSamples(req, res, searchParams, pathname.slice('/api/export/samples/'.length));
+    }
     return problem(res, 404, 'notFound', 'Page not found.');
   } catch (error) {
     console.error(error);

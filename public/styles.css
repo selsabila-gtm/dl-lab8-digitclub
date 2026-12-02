@@ -100,6 +100,24 @@ small { display: block; margin-top: 5px; color: var(--muted); font-size: .875rem
 .actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 13px; }
 .actions button { padding: 9px 15px; border-radius: 10px; }
 .export-actions { flex-wrap: wrap; }
+.dataset-browser { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 12px; }
+.dataset-browser h3 { margin: 0 0 8px; font-size: 1.05rem; }
+#export-dialog:has(.dataset-browser:not([hidden])) { width: min(700px, calc(100% - 32px)); }
+.sample-folders, .sample-gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); gap: 8px; }
+.sample-folders button, .sample-gallery li { display: grid; justify-items: center; align-content: start; gap: 5px; padding: 9px 6px; border: 1px solid var(--line); border-radius: 10px; text-align: center; }
+.sample-folders button { color: var(--ink); background: #fff6cf; }
+.sample-folders button:hover { background: var(--yellow); }
+.sample-folders b { font-variant-numeric: tabular-nums; }
+.folder-icon { position: relative; width: 24px; height: 15px; margin-top: 4px; border-radius: 3px; background: #e9be53; }
+.folder-icon::before { content: ""; position: absolute; inset-inline-start: 0; top: -4px; width: 10px; height: 5px; border-radius: 2px 2px 0 0; background: #e9be53; }
+.folder-total { padding: 2px 8px; background: var(--yellow); border-radius: 8px; font-weight: 700; }
+.sample-gallery { list-style: none; margin: 6px 0; padding: 0; }
+.sample-gallery li { background: #fcf5f8; }
+.sample-gallery img { display: block; width: 70px; height: 70px; image-rendering: pixelated; border-radius: 6px; background: #000; }
+.sample-gallery bdi, .sample-gallery time { font-size: .875rem; overflow-wrap: anywhere; }
+.sample-gallery time { color: var(--muted); }
+.sample-delete { color: #9a2746; }
+.sample-pages { align-items: center; justify-content: center; }
 .primary { border: 1px solid #e5aac6; background: var(--pink); color: #62203f; font-weight: 760; }
 .primary:hover, .quiet:hover { filter: brightness(.96); }
 .feedback { font-size: .9rem; }
