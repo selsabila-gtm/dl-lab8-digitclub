@@ -23,10 +23,14 @@ db.exec(`
     nickname TEXT NOT NULL, source TEXT NOT NULL, created TEXT NOT NULL,
     fingerprint TEXT NOT NULL UNIQUE, pixels BLOB NOT NULL,
     hand TEXT CHECK (hand IN ('left', 'right')),
-    consent_accepted INTEGER CHECK (consent_accepted = 1)
+    consent_accepted INTEGER CHECK (consent_accepted = 1),
+    owner_hash TEXT
   );
   CREATE INDEX IF NOT EXISTS samples_by_exact_nickname ON samples(nickname COLLATE BINARY);
   CREATE INDEX IF NOT EXISTS samples_by_digit_and_date ON samples(digit, created DESC, id DESC);
+  CREATE TABLE IF NOT EXISTS contributor_profiles (
+    owner_hash TEXT PRIMARY KEY, nickname TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS export_attempts (
     client TEXT PRIMARY KEY, failures INTEGER NOT NULL, expires INTEGER NOT NULL,
     lockouts INTEGER NOT NULL DEFAULT 0
@@ -42,6 +46,10 @@ if (!columns.some(column => column.name === 'hand')) {
 if (!columns.some(column => column.name === 'consent_accepted')) {
   db.exec('ALTER TABLE samples ADD COLUMN consent_accepted INTEGER CHECK (consent_accepted = 1)');
 }
+if (!columns.some(column => column.name === 'owner_hash')) {
+  db.exec('ALTER TABLE samples ADD COLUMN owner_hash TEXT');
+}
+db.exec('CREATE INDEX IF NOT EXISTS samples_by_owner ON samples(owner_hash) WHERE owner_hash IS NOT NULL');
 if (!db.prepare('PRAGMA table_info(export_attempts)').all().some(column => column.name === 'lockouts')) {
   db.exec('ALTER TABLE export_attempts ADD COLUMN lockouts INTEGER NOT NULL DEFAULT 0');
   db.prepare('UPDATE export_attempts SET lockouts = 1 WHERE failures >= ?').run(maxExportFailures);
@@ -51,9 +59,10 @@ db.exec('COMMIT');
 // Older databases require a value in the retired column. Zero marks a sample collected without rounds.
 const hasLegacyRound = columns.some(column => column.name === 'round');
 const insertSample = db.prepare(`
-  INSERT INTO samples (id, ${hasLegacyRound ? 'round, ' : ''}digit, nickname, hand, consent_accepted, source, created, fingerprint, pixels)
-  VALUES (?, ${hasLegacyRound ? '0, ' : ''}?, ?, ?, 1, ?, ?, ?, ?)
+  INSERT INTO samples (id, ${hasLegacyRound ? 'round, ' : ''}digit, nickname, hand, consent_accepted, source, created, fingerprint, pixels, owner_hash)
+  VALUES (?, ${hasLegacyRound ? '0, ' : ''}?, ?, ?, 1, ?, ?, ?, ?, ?)
 `);
+const findProfile = db.prepare('SELECT nickname FROM contributor_profiles WHERE owner_hash = ?');
 
 const staticFiles = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -69,6 +78,7 @@ const json = (res, status, data) => {
 const problem = (res, status, code, error) => json(res, status, { code, error });
 const digest = value => createHash('sha256').update(value).digest();
 const validNickname = value => typeof value === 'string' && /^[\p{L}\p{N}][\p{L}\p{N} _'-]{0,23}$/u.test(value);
+const validOwnerToken = value => typeof value === 'string' && /^[\da-f]{64}$/.test(value);
 const sameKey = value => Boolean(adminKey && typeof value === 'string' &&
   timingSafeEqual(digest(value), digest(adminKey)));
 
@@ -178,7 +188,7 @@ async function readPayload(req, res) {
 async function submit(req, res, showAll) {
   const sample = await readPayload(req, res);
   if (!sample) return;
-  const { nickname, id, digit, hand, consentAccepted, source, pixels } = sample;
+  const { nickname, ownerToken, id, digit, hand, consentAccepted, source, pixels } = sample;
   if (!validNickname(nickname) || !['left', 'right'].includes(hand) || consentAccepted !== true) {
     return problem(res, 400, 'invalidContributor', 'Enter a nickname, choose your writing hand, and accept the dataset consent.');
   }
@@ -192,19 +202,61 @@ async function submit(req, res, showAll) {
   if (image.filter(pixel => pixel > 40).length < 8) {
     return problem(res, 400, 'faintDigit', 'The image is too faint. Try a thicker, darker line.');
   }
+  if (ownerToken !== undefined && !validOwnerToken(ownerToken)) {
+    return problem(res, 400, 'invalidContributor', 'Invalid contributor details.');
+  }
+  const ownerHash = ownerToken === undefined ? null : digest(ownerToken).toString('hex');
+  const profile = ownerHash ? findProfile.get(ownerHash) : undefined;
+  if (profile && profile.nickname !== nickname) {
+    return problem(res, 409, 'nicknameChanged', 'Your nickname has changed. Refresh this page and try again.');
+  }
   // An identical retry can recover from a dropped response without counting twice.
   const fingerprint = digest(image).toString('hex');
-  const existing = db.prepare('SELECT id, digit, nickname, hand, consent_accepted, source, fingerprint FROM samples WHERE id = ? OR fingerprint = ?').all(id, fingerprint);
+  const existing = db.prepare('SELECT id, digit, nickname, hand, consent_accepted, source, fingerprint, owner_hash FROM samples WHERE id = ? OR fingerprint = ?').all(id, fingerprint);
   if (existing.length) {
     const [previous] = existing;
     if (existing.length === 1 && previous.id === id &&
         previous.digit === digit && previous.nickname === nickname && previous.hand === hand &&
+        previous.owner_hash === ownerHash &&
         previous.consent_accepted === 1 && previous.source === source &&
         previous.fingerprint === fingerprint) return json(res, 200, leaderboard(nickname, showAll));
     return problem(res, 409, 'duplicateDigit', 'This image was already contributed. Please write a fresh digit.');
   }
-  insertSample.run(id, digit, nickname, hand, source, new Date().toISOString(), fingerprint, image);
+  if (ownerHash && !profile) {
+    db.prepare('INSERT INTO contributor_profiles (owner_hash, nickname) VALUES (?, ?)').run(ownerHash, nickname);
+  }
+  insertSample.run(id, digit, nickname, hand, source, new Date().toISOString(), fingerprint, image, ownerHash);
   return json(res, 201, leaderboard(nickname, showAll));
+}
+
+async function renameContributor(req, res) {
+  const payload = await readPayload(req, res);
+  if (!payload) return;
+  const { ownerToken, previousNickname, nickname } = payload;
+  if (!validOwnerToken(ownerToken) || !validNickname(previousNickname) || !validNickname(nickname)) {
+    return problem(res, 400, 'invalidContributor', 'Invalid contributor details.');
+  }
+
+  const ownerHash = digest(ownerToken).toString('hex');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const profile = findProfile.get(ownerHash);
+    if (profile && profile.nickname !== previousNickname && profile.nickname !== nickname) {
+      db.exec('ROLLBACK');
+      return problem(res, 409, 'nicknameChanged', 'Your nickname has changed. Refresh this page and try again.');
+    }
+    db.prepare(`
+      INSERT INTO contributor_profiles (owner_hash, nickname) VALUES (?, ?)
+      ON CONFLICT(owner_hash) DO UPDATE SET nickname = excluded.nickname
+    `).run(ownerHash, nickname);
+    const { changes } = db.prepare('UPDATE samples SET nickname = ? WHERE owner_hash = ? AND nickname <> ?')
+      .run(nickname, ownerHash, nickname);
+    db.exec('COMMIT');
+    return json(res, 200, { nickname, updated: changes });
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 function exportClient(req) {
@@ -349,6 +401,7 @@ createServer(async (req, res) => {
       return json(res, 200, leaderboard(searchParams.get('nickname'), searchParams.get('all') === '1'));
     }
     if (req.method === 'POST' && pathname === '/api/samples') return await submit(req, res, searchParams.get('all') === '1');
+    if (req.method === 'POST' && pathname === '/api/contributor/rename') return await renameContributor(req, res);
     if (req.method === 'GET' && pathname === '/api/export') return exportDataset(req, res);
     if (req.method === 'GET' && pathname === '/api/export/status') return exportStatus(req, res);
     if (req.method === 'GET' && pathname === '/api/export/counts') return datasetCounts(req, res);

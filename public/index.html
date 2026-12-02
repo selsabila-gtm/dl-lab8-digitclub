@@ -90,7 +90,10 @@
         </section>
         <section class="card leaderboard" id="leaderboard" aria-labelledby="leaderboard-title">
           <div class="section-head"><h2 id="leaderboard-title" data-i18n="leaderboard">Leaderboard</h2><span class="live" id="live" data-i18n="connecting">Connecting</span></div>
-          <p data-i18n="leaderboardDescription">Most digits contributed overall.</p>
+          <p class="leaderboard-total" id="leaderboard-total" hidden>
+            <span data-i18n="totalContributions">Total contributions</span>
+            <strong id="leaderboard-total-count"></strong>
+          </p>
           <button class="text-button leaderboard-toggle" type="button" id="toggle-leaderboard" aria-expanded="false" aria-controls="leaders" data-i18n="leaderboardSeeAll" hidden>See all</button>
           <ol id="leaders"></ol>
           <p class="empty" id="empty" data-i18n="leaderboardLoading">Loading contributors…</p>

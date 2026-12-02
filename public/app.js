@@ -8,10 +8,13 @@ const sampleForm = byId('sample-form');
 const file = byId('file');
 const exportDialog = byId('export-dialog');
 const profileKey = 'digit-club-contributor';
+const ownerTokenKey = 'digit-club-owner-token';
 const languageKey = 'digit-club-language';
 const nicknamePattern = /^[\p{L}\p{N}][\p{L}\p{N} _'-]{0,23}$/u;
 let language = 'en';
 let contributor;
+let ownerToken;
+let renamingContributor = false;
 let statsLoaded = false;
 let showAllLeaders = false;
 let digit;
@@ -148,8 +151,23 @@ function loadContributor() {
   if (!contributor) openContributor();
 }
 
-contributorForm.addEventListener('submit', event => {
+function contributorToken() {
+  if (ownerToken) return ownerToken;
+  try {
+    const saved = localStorage.getItem(ownerTokenKey);
+    if (/^[\da-f]{64}$/.test(saved || '')) {
+      ownerToken = saved;
+      return ownerToken;
+    }
+  } catch {}
+  ownerToken = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, '0')).join('');
+  try { localStorage.setItem(ownerTokenKey, ownerToken); } catch {}
+  return ownerToken;
+}
+
+contributorForm.addEventListener('submit', async event => {
   event.preventDefault();
+  if (renamingContributor) return;
   const name = nickname.value.trim();
   if (!nicknamePattern.test(name)) {
     status('contributor-feedback', 'invalidNickname', true);
@@ -161,8 +179,30 @@ contributorForm.addEventListener('submit', event => {
     status('contributor-feedback', 'chooseHandAndConsent', true);
     return;
   }
-  if (contributor?.nickname !== name || contributor?.hand !== hand) pending = undefined;
-  if (contributor?.nickname !== name) status('feedback', '');
+  const previousNickname = contributor?.nickname;
+  const renaming = previousNickname !== undefined && previousNickname !== name;
+  if (renaming) {
+    renamingContributor = true;
+    byId('save-contributor').disabled = byId('cancel-contributor').disabled = true;
+    status('contributor-feedback', 'updatingNickname');
+    try {
+      const response = await fetch('/api/contributor/rename', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ previousNickname, nickname: name, ownerToken: contributorToken() }),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!response.ok) throw new Error((await response.json()).code || 'requestFailed');
+    } catch (error) {
+      status('contributor-feedback', error.message, true);
+      return;
+    } finally {
+      renamingContributor = false;
+      byId('save-contributor').disabled = byId('cancel-contributor').disabled = false;
+    }
+  }
+  if (previousNickname !== name || contributor?.hand !== hand) pending = undefined;
+  if (previousNickname !== name) status('feedback', renaming ? 'nicknameUpdated' : '');
   contributor = { nickname: name, hand, consentAccepted: true };
   try { localStorage.setItem(profileKey, JSON.stringify(contributor)); } catch {}
   contributorDialog.close();
@@ -175,6 +215,9 @@ contributorForm.addEventListener('submit', event => {
 byId('start-contributor').addEventListener('click', openContributor);
 byId('edit-contributor').addEventListener('click', openContributor);
 byId('cancel-contributor').addEventListener('click', () => contributorDialog.close());
+contributorDialog.addEventListener('cancel', event => {
+  if (renamingContributor) event.preventDefault();
+});
 contributorDialog.addEventListener('close', () => {
   if (!contributor) byId('start-contributor').focus();
 });
@@ -204,6 +247,8 @@ pickDigit(0);
 
 function showStats(data, expanded) {
   showProgress(data.personalTotal, data.personalCounts);
+  byId('leaderboard-total-count').textContent = data.total;
+  byId('leaderboard-total').hidden = false;
   statsLoaded = true;
   updateSubmitAvailability();
   if (expanded !== showAllLeaders) {
@@ -415,7 +460,7 @@ sampleForm.addEventListener('submit', async event => {
     const pixels = normalize(image, inputSource === 'canvas');
     if (pending?.pixels !== pixels || pending?.digit !== label || pending?.source !== inputSource) {
       const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
-      pending = { id, digit: label, ...contributor, source: inputSource, pixels };
+      pending = { id, digit: label, ...contributor, ownerToken: contributorToken(), source: inputSource, pixels };
     }
     const expanded = showAllLeaders;
     const response = await fetch(expanded ? '/api/samples?all=1' : '/api/samples', {
