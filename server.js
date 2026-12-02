@@ -19,7 +19,7 @@ db.exec(`
     hand TEXT CHECK (hand IN ('left', 'right')),
     consent_accepted INTEGER CHECK (consent_accepted = 1)
   );
-  CREATE INDEX IF NOT EXISTS samples_by_nickname ON samples(nickname COLLATE NOCASE);
+  CREATE INDEX IF NOT EXISTS samples_by_exact_nickname ON samples(nickname COLLATE BINARY);
 `);
 
 db.exec('BEGIN IMMEDIATE');
@@ -118,9 +118,9 @@ function zip(files) {
 
 function leaderboard(nickname) {
   const leaders = db.prepare(`
-    SELECT min(nickname) AS nickname, count(*) AS count FROM samples
-    GROUP BY nickname COLLATE NOCASE
-    ORDER BY count DESC, nickname COLLATE NOCASE LIMIT 10
+    SELECT nickname, count(*) AS count FROM samples
+    GROUP BY nickname COLLATE BINARY
+    ORDER BY count DESC, nickname COLLATE BINARY LIMIT 10
   `).all();
   const counts = Array(10).fill(0);
   for (const row of db.prepare('SELECT digit, count(*) AS count FROM samples GROUP BY digit').all()) {
@@ -132,7 +132,7 @@ function leaderboard(nickname) {
     personalCounts = Array(10).fill(0);
     const rows = db.prepare(`
       SELECT digit, count(*) AS count FROM samples
-      WHERE nickname = ? COLLATE NOCASE GROUP BY digit
+      WHERE nickname = ? COLLATE BINARY GROUP BY digit
     `).all(nickname);
     for (const { digit, count } of rows) personalCounts[digit] = count;
     personalTotal = personalCounts.reduce((sum, count) => sum + count, 0);
@@ -140,24 +140,29 @@ function leaderboard(nickname) {
   return { counts, leaders, total: counts.reduce((sum, count) => sum + count, 0), personalTotal, personalCounts };
 }
 
-async function submit(req, res) {
+async function readPayload(req, res) {
   let size = 0;
   const chunks = [];
   for await (const chunk of req) {
     size += chunk.length;
     if (size > 4096) {
       problem(res, 413, 'sampleTooLarge', 'Sample is too large.');
-      return;
+      return null;
     }
     chunks.push(chunk);
   }
-  let sample;
   try {
-    sample = JSON.parse(Buffer.concat(chunks));
-  } catch {
-    return problem(res, 400, 'invalidSample', 'Invalid sample.');
-  }
-  const { id, digit, nickname, hand, consentAccepted, source, pixels } = sample || {};
+    const payload = JSON.parse(Buffer.concat(chunks));
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) return payload;
+  } catch {}
+  problem(res, 400, 'invalidSample', 'Invalid sample.');
+  return null;
+}
+
+async function submit(req, res) {
+  const sample = await readPayload(req, res);
+  if (!sample) return;
+  const { nickname, id, digit, hand, consentAccepted, source, pixels } = sample;
   if (!validNickname(nickname) || !['left', 'right'].includes(hand) || consentAccepted !== true) {
     return problem(res, 400, 'invalidContributor', 'Enter a nickname, choose your writing hand, and accept the dataset consent.');
   }

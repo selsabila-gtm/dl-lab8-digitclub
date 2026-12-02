@@ -48,7 +48,26 @@ p { margin: 0; color: var(--muted); line-height: 1.55; }
 .section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 h2 { margin: 0; font-size: 1.32rem; letter-spacing: -.04em; }
 .section-head p, .leaderboard > p { margin-top: 5px; }
-.prompt { display: grid; place-items: center; width: 53px; height: 54px; flex: none; border-radius: 15px; background: var(--yellow); color: #694b15; font: italic 700 2.3rem Georgia, serif; }
+.prompt {
+  display: grid;
+  place-items: center;
+  gap: 4px;
+  inline-size: clamp(6.25rem, 14vw, 8.5rem);
+  padding: 8px;
+  flex: none;
+  border-radius: 18px;
+  background: var(--yellow);
+  color: #694b15;
+  text-align: center;
+}
+.prompt-label {
+  font-size: .875rem;
+  font-weight: 750;
+  line-height: 1.25;
+}
+.prompt-digit {
+  font: italic 700 clamp(3.75rem, 8vw, 6rem)/1 Georgia, serif;
+}
 form { margin-top: 18px; }
 label { display: block; margin-bottom: 6px; font-size: .94rem; font-weight: 700; }
 input[type=text], input:not([type]), input[type=password] { width: 100%; padding: 10px 12px; color: var(--ink); background: #fff; border: 1px solid #d9c4ce; border-radius: 10px; }

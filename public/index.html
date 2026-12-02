@@ -37,8 +37,11 @@
     <div class="layout">
       <section class="card collect" id="collect" aria-labelledby="collect-title">
         <div class="section-head">
-          <div><h2 id="collect-title" data-i18n="contribute">Contribute a digit</h2><p data-i18n="contributeDescription">Draw it here or upload a photo of one digit.</p></div>
-          <span class="prompt" id="prompt" aria-label="Digit to write" data-i18n-label="digitPrompt">–</span>
+          <div><h2 id="collect-title" data-i18n="contribute">Contribute a digit</h2><p data-i18n="contributeDescription">Draw the digit shown or upload a photo of the same digit.</p></div>
+          <div class="prompt">
+            <span class="prompt-label" data-i18n="digitPrompt" aria-hidden="true">Write this digit</span>
+            <strong class="prompt-digit" id="prompt" aria-label="Write this digit" data-i18n-label="digitPrompt">–</strong>
+          </div>
         </div>
 
         <div class="actions" id="contributor-setup">
@@ -111,7 +114,7 @@
     <form id="contributor-form" novalidate>
       <label for="nickname" data-i18n="nickname">Your nickname</label>
       <input id="nickname" maxlength="24" required placeholder="e.g. SketchBee" data-i18n-placeholder="nicknameExample" dir="auto" autocomplete="nickname" aria-describedby="nickname-note" autofocus>
-      <small id="nickname-note" data-i18n="nicknameNote">Shown on the leaderboard.</small>
+      <small id="nickname-note" data-i18n="nicknameNote">Shown on the leaderboard. Capitalization matters.</small>
       <fieldset class="hand-options">
         <legend data-i18n="whichHand">Which hand do you write with?</legend>
         <label><input type="radio" name="hand" id="hand-left" value="left" required> <span data-i18n="leftHand">Left hand</span></label>
