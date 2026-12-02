@@ -1,0 +1,462 @@
+const byId = id => document.getElementById(id);
+const canvas = byId('canvas');
+const context = canvas.getContext('2d', { willReadFrequently: true });
+const nickname = byId('nickname');
+const contributorDialog = byId('contributor-dialog');
+const contributorForm = byId('contributor-form');
+const sampleForm = byId('sample-form');
+const file = byId('file');
+const exportDialog = byId('export-dialog');
+const profileKey = 'digit-club-contributor';
+const languageKey = 'digit-club-language';
+const nicknamePattern = /^[\p{L}\p{N}][\p{L}\p{N} _'-]{0,23}$/u;
+let language = 'en';
+let contributor;
+let statsLoaded = false;
+let digit;
+let source = 'canvas';
+let pointer;
+let pending;
+let submitting = false;
+let exporting = false;
+let latestRequest = 0;
+
+function translate(key, digit) {
+  if (!key) return '';
+  const dictionary = translations[language];
+  const message = Object.hasOwn(dictionary, key) ? dictionary[key] : dictionary.requestFailed;
+  return digit === undefined ? message : message.replace('{digit}', digit);
+}
+
+function setText(element, key) {
+  element.dataset.i18n = key;
+  element.textContent = translate(key, element.dataset.digit);
+}
+
+function setLanguage(value) {
+  language = Object.hasOwn(translations, value) ? value : 'en';
+  document.documentElement.lang = language;
+  document.documentElement.dir = language === 'ar' ? 'rtl' : 'ltr';
+  document.title = translate('title');
+  for (const element of document.querySelectorAll('[data-i18n]')) setText(element, element.dataset.i18n);
+  for (const element of document.querySelectorAll('[data-i18n-label]')) {
+    element.setAttribute('aria-label', translate(element.dataset.i18nLabel, element.dataset.digit));
+  }
+  for (const element of document.querySelectorAll('[data-i18n-placeholder]')) {
+    element.placeholder = translate(element.dataset.i18nPlaceholder);
+  }
+  for (const picker of document.querySelectorAll('[data-language-picker]')) picker.value = language;
+}
+
+function loadLanguage() {
+  const preferred = navigator.languages.map(locale => locale.split('-')[0])
+    .find(value => Object.hasOwn(translations, value));
+  let saved;
+  try { saved = localStorage.getItem(languageKey); } catch {}
+  setLanguage(saved || preferred || 'en');
+  for (const picker of document.querySelectorAll('[data-language-picker]')) {
+    picker.addEventListener('change', () => {
+      setLanguage(picker.value);
+      try { localStorage.setItem(languageKey, language); } catch {}
+    });
+  }
+}
+
+function status(id, key, error = false) {
+  const element = byId(id);
+  setText(element, key);
+  element.classList.toggle('error', error);
+}
+
+function updateSubmitAvailability() {
+  byId('submit-digit').disabled = !contributor || !statsLoaded || submitting;
+  byId('sample-controls').inert = submitting;
+  byId('edit-contributor').disabled = submitting;
+}
+
+function showContributor() {
+  const ready = Boolean(contributor);
+  byId('contributor-setup').hidden = ready;
+  byId('contributor').hidden = !ready;
+  sampleForm.hidden = !ready;
+  if (ready) {
+    byId('contributor-name').textContent = contributor.nickname;
+    setText(byId('contributor-hand'), contributor.hand === 'left' ? 'leftHand' : 'rightHand');
+  }
+  updateSubmitAvailability();
+}
+
+function openContributor() {
+  if (contributor) {
+    nickname.value = contributor.nickname;
+    byId('hand-left').checked = contributor.hand === 'left';
+    byId('hand-right').checked = contributor.hand === 'right';
+    byId('consent').checked = contributor.consentAccepted;
+  }
+  setText(byId('contributor-title'), contributor ? 'editTitle' : 'setup');
+  setText(byId('cancel-contributor'), contributor ? 'cancel' : 'later');
+  setText(byId('save-contributor'), contributor ? 'saveDetails' : 'continue');
+  status('contributor-feedback', '');
+  contributorDialog.showModal();
+}
+
+function showProgress(total, counts) {
+  const known = Number.isInteger(total);
+  const breakdown = byId('personal-counts');
+  byId('personal-progress').hidden = !known;
+  byId('progress-note').hidden = known;
+  breakdown.hidden = !known || !Array.isArray(counts);
+  breakdown.replaceChildren(...(breakdown.hidden ? [] : counts.map((count, digit) => {
+    const item = document.createElement('li');
+    const label = document.createElement('span');
+    const value = document.createElement('b');
+    label.dataset.digit = digit;
+    setText(label, 'digitLabel');
+    value.textContent = count;
+    item.append(label, value);
+    return item;
+  })));
+  if (known) {
+    byId('personal-total').textContent = total;
+    setText(byId('personal-unit'), total === 1 ? 'oneSubmission' : 'manySubmissions');
+  } else {
+    setText(byId('progress-note'), contributor ? 'progressLoading' : 'progressSetup');
+  }
+}
+
+function loadContributor() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(profileKey));
+    if (typeof saved?.nickname === 'string' && nicknamePattern.test(saved.nickname) &&
+        ['left', 'right'].includes(saved.hand) && saved.consentAccepted === true) {
+      contributor = { nickname: saved.nickname, hand: saved.hand, consentAccepted: true };
+    } else {
+      nickname.value = localStorage.getItem('digit-club-nickname') || '';
+    }
+  } catch {}
+  showContributor();
+  showProgress(null);
+  if (!contributor) openContributor();
+}
+
+contributorForm.addEventListener('submit', event => {
+  event.preventDefault();
+  const name = nickname.value.trim();
+  if (!nicknamePattern.test(name)) {
+    status('contributor-feedback', 'invalidNickname', true);
+    nickname.focus();
+    return;
+  }
+  const hand = contributorForm.querySelector('input[name="hand"]:checked')?.value;
+  if (!['left', 'right'].includes(hand) || !byId('consent').checked) {
+    status('contributor-feedback', 'chooseHandAndConsent', true);
+    return;
+  }
+  if (contributor?.nickname !== name || contributor?.hand !== hand) pending = undefined;
+  if (contributor?.nickname !== name) status('feedback', '');
+  contributor = { nickname: name, hand, consentAccepted: true };
+  try { localStorage.setItem(profileKey, JSON.stringify(contributor)); } catch {}
+  contributorDialog.close();
+  showContributor();
+  showProgress(null);
+  byId(source === 'canvas' ? 'draw-mode' : 'paper-mode').focus();
+  refresh();
+});
+
+byId('start-contributor').addEventListener('click', openContributor);
+byId('edit-contributor').addEventListener('click', openContributor);
+byId('cancel-contributor').addEventListener('click', () => contributorDialog.close());
+contributorDialog.addEventListener('close', () => {
+  if (!contributor) byId('start-contributor').focus();
+});
+
+function pickDigit(value) {
+  digit = value;
+  const prompt = byId('prompt');
+  prompt.textContent = value;
+  prompt.dataset.i18nLabel = 'selectedDigit';
+  prompt.dataset.digit = value;
+  prompt.setAttribute('aria-label', translate('selectedDigit', value));
+  [...byId('digits').children].forEach((button, index) => button.setAttribute('aria-pressed', index === value));
+}
+
+for (let value = 0; value < 10; value++) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = value;
+  button.setAttribute('aria-pressed', 'false');
+  button.addEventListener('click', () => {
+    pending = undefined;
+    pickDigit(value);
+  });
+  byId('digits').append(button);
+}
+
+function showStats(data) {
+  showProgress(data.personalTotal, data.personalCounts);
+  statsLoaded = true;
+  if (digit === undefined) pickDigit(data.counts.indexOf(Math.min(...data.counts)));
+  updateSubmitAvailability();
+  byId('leaders').replaceChildren(...data.leaders.map(({ nickname: name, count }, index) => {
+    const row = document.createElement('li');
+    const rank = document.createElement('span');
+    rank.className = 'rank';
+    rank.textContent = index + 1;
+    const label = document.createElement('bdi');
+    label.textContent = name;
+    const score = document.createElement('strong');
+    score.textContent = count;
+    row.append(rank, label, score);
+    return row;
+  }));
+  byId('empty').hidden = data.leaders.length > 0;
+  setText(byId('empty'), 'leaderboardEmpty');
+  setText(byId('live'), 'live');
+  byId('live').dataset.live = 'true';
+}
+
+async function refresh() {
+  const request = ++latestRequest;
+  const query = contributor ? `?${new URLSearchParams({ nickname: contributor.nickname })}` : '';
+  try {
+    const response = await fetch(`/api/leaderboard${query}`, { signal: AbortSignal.timeout(5000) });
+    if (!response.ok) throw new Error();
+    const data = await response.json();
+    if (request === latestRequest) showStats(data);
+  } catch {
+    if (request !== latestRequest) return;
+    setText(byId('live'), 'reconnecting');
+    byId('live').dataset.live = 'false';
+    if (!statsLoaded) setText(byId('empty'), 'tryingToConnect');
+    if (contributor && !byId('progress-note').hidden) setText(byId('progress-note'), 'progressReconnect');
+  }
+}
+
+function position(event) {
+  const rect = canvas.getBoundingClientRect();
+  return [(event.clientX - rect.left) * canvas.width / rect.width, (event.clientY - rect.top) * canvas.height / rect.height];
+}
+
+canvas.addEventListener('pointerdown', event => {
+  if (pointer !== undefined || event.button !== 0) return;
+  pointer = event.pointerId;
+  canvas.setPointerCapture(pointer);
+  const [x, y] = position(event);
+  context.fillStyle = '#22151d';
+  context.strokeStyle = context.fillStyle;
+  context.lineWidth = 18;
+  context.lineCap = 'round';
+  context.beginPath();
+  context.arc(x, y, 9, 0, Math.PI * 2);
+  context.fill();
+  context.beginPath();
+  context.moveTo(x, y);
+  byId('pad-label').hidden = true;
+  pending = undefined;
+});
+canvas.addEventListener('pointermove', event => {
+  if (event.pointerId !== pointer) return;
+  const [x, y] = position(event);
+  context.lineTo(x, y);
+  context.stroke();
+  context.beginPath();
+  context.moveTo(x, y);
+});
+for (const eventName of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  canvas.addEventListener(eventName, event => {
+    if (pointer === event.pointerId) pointer = undefined;
+  });
+}
+
+function clearSample() {
+  pending = undefined;
+  context.clearRect(0, 0, canvas.width, canvas.height);
+  file.value = '';
+  updateFileName();
+  byId('pad-label').hidden = false;
+}
+
+function updateFileName() {
+  const name = file.files[0]?.name || '';
+  const label = byId('file-name');
+  label.textContent = name;
+  label.hidden = !name;
+}
+
+function setSource(next) {
+  source = next;
+  pending = undefined;
+  const drawing = next === 'canvas';
+  byId('draw-panel').hidden = !drawing;
+  byId('paper-panel').hidden = drawing;
+  byId('draw-mode').setAttribute('aria-pressed', drawing);
+  byId('paper-mode').setAttribute('aria-pressed', !drawing);
+  status('feedback', '');
+}
+
+async function paperCanvas() {
+  const imageFile = file.files[0];
+  if (!imageFile) throw new Error('photoRequired');
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(imageFile.type) || imageFile.size > 12 * 1024 * 1024) {
+    throw new Error('photoType');
+  }
+  const url = URL.createObjectURL(imageFile);
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    const scale = Math.min(1, 800 / Math.max(image.naturalWidth, image.naturalHeight));
+    const photo = document.createElement('canvas');
+    photo.width = Math.max(1, Math.round(image.naturalWidth * scale));
+    photo.height = Math.max(1, Math.round(image.naturalHeight * scale));
+    const ctx = photo.getContext('2d');
+    ctx.fillStyle = 'white';
+    ctx.fillRect(0, 0, photo.width, photo.height);
+    ctx.drawImage(image, 0, 0, photo.width, photo.height);
+    return photo;
+  } catch {
+    throw new Error('photoUnreadable');
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function normalize(input, drawing) {
+  const { width, height } = input;
+  const rgba = input.getContext('2d').getImageData(0, 0, width, height).data;
+  const mask = new ImageData(width, height);
+  let left = width;
+  let top = height;
+  let right = -1;
+  let bottom = -1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const index = (y * width + x) * 4;
+      const luminance = .2126 * rgba[index] + .7152 * rgba[index + 1] + .0722 * rgba[index + 2];
+      const ink = drawing ? rgba[index + 3] : Math.max(0, (180 - luminance) * 1.6);
+      mask.data[index] = mask.data[index + 1] = mask.data[index + 2] = ink;
+      mask.data[index + 3] = 255;
+      if (ink > 35) {
+        left = Math.min(left, x);
+        top = Math.min(top, y);
+        right = Math.max(right, x);
+        bottom = Math.max(bottom, y);
+      }
+    }
+  }
+  const cropWidth = right - left + 1;
+  const cropHeight = bottom - top + 1;
+  if (right < 0 || Math.max(cropWidth, cropHeight) < (drawing ? 35 : 8)) {
+    throw new Error('unclearDigit');
+  }
+  const crop = document.createElement('canvas');
+  crop.width = width;
+  crop.height = height;
+  crop.getContext('2d').putImageData(mask, 0, 0);
+  const output = document.createElement('canvas');
+  output.width = output.height = 28;
+  const outputContext = output.getContext('2d');
+  const scale = 20 / Math.max(cropWidth, cropHeight);
+  const outputWidth = cropWidth * scale;
+  const outputHeight = cropHeight * scale;
+  outputContext.fillStyle = '#000';
+  outputContext.fillRect(0, 0, 28, 28);
+  outputContext.imageSmoothingQuality = 'high';
+  outputContext.drawImage(crop, left, top, cropWidth, cropHeight, (28 - outputWidth) / 2, (28 - outputHeight) / 2, outputWidth, outputHeight);
+  return btoa(String.fromCharCode(...outputContext.getImageData(0, 0, 28, 28).data.filter((_, index) => index % 4 === 0)));
+}
+
+byId('clear').addEventListener('click', () => {
+  clearSample();
+  status('feedback', '');
+});
+byId('draw-mode').addEventListener('click', () => setSource('canvas'));
+byId('paper-mode').addEventListener('click', () => setSource('paper'));
+file.addEventListener('change', () => {
+  pending = undefined;
+  updateFileName();
+});
+
+sampleForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (byId('submit-digit').disabled || sampleForm.hidden || pointer !== undefined) return;
+  submitting = true;
+  updateSubmitAvailability();
+  status('feedback', 'saving');
+  try {
+    const inputSource = source;
+    const label = digit;
+    const image = inputSource === 'canvas' ? canvas : await paperCanvas();
+    const pixels = normalize(image, inputSource === 'canvas');
+    if (pending?.pixels !== pixels || pending?.digit !== label || pending?.source !== inputSource) {
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+      pending = { id, digit: label, ...contributor, source: inputSource, pixels };
+    }
+    const response = await fetch('/api/samples', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pending),
+      signal: AbortSignal.timeout(10000),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.code || 'requestFailed');
+    latestRequest++;
+    showStats(data);
+    clearSample();
+    pickDigit(data.counts.indexOf(Math.min(...data.counts)));
+    status('feedback', 'saved');
+  } catch (error) {
+    const message = ['TimeoutError', 'TypeError'].includes(error.name) ? 'retrySubmit' : error.message;
+    status('feedback', message, true);
+  } finally {
+    submitting = false;
+    updateSubmitAvailability();
+  }
+});
+
+byId('admin').addEventListener('click', () => {
+  byId('key').value = '';
+  status('export-status', '');
+  exportDialog.showModal();
+});
+byId('cancel-export').addEventListener('click', () => exportDialog.close());
+exportDialog.addEventListener('cancel', event => { if (exporting) event.preventDefault(); });
+byId('export-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (exporting) return;
+  const key = byId('key');
+  if (!key.value.trim()) {
+    status('export-status', 'keyRequired', true);
+    key.focus();
+    return;
+  }
+  exporting = true;
+  const button = event.submitter;
+  button.disabled = byId('cancel-export').disabled = true;
+  status('export-status', 'preparingZip');
+  try {
+    const response = await fetch('/api/export', {
+      headers: { Authorization: `Bearer ${key.value}` },
+      signal: AbortSignal.timeout(30000),
+    });
+    if (!response.ok) throw new Error((await response.json()).code || 'requestFailed');
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'digit-club-dataset.zip';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    byId('key').value = '';
+    exportDialog.close();
+  } catch (error) {
+    status('export-status', error.message, true);
+  } finally {
+    exporting = false;
+    button.disabled = byId('cancel-export').disabled = false;
+  }
+});
+
+loadLanguage();
+loadContributor();
+refresh();
+setInterval(refresh, 4000);

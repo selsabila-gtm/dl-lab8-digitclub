@@ -1,0 +1,236 @@
+import { createServer } from 'node:http';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { crc32, deflateSync } from 'node:zlib';
+
+const directory = process.env.DATA_DIR || process.env.RAILWAY_VOLUME_MOUNT_PATH || 'data';
+const adminKey = process.env.ADMIN_KEY;
+mkdirSync(directory, { recursive: true });
+const db = new DatabaseSync(join(directory, 'digits.sqlite'));
+db.exec(`
+  PRAGMA journal_mode=WAL;
+  PRAGMA busy_timeout=5000;
+  CREATE TABLE IF NOT EXISTS samples (
+    id TEXT PRIMARY KEY, digit INTEGER NOT NULL,
+    nickname TEXT NOT NULL, source TEXT NOT NULL, created TEXT NOT NULL,
+    fingerprint TEXT NOT NULL UNIQUE, pixels BLOB NOT NULL,
+    hand TEXT CHECK (hand IN ('left', 'right')),
+    consent_accepted INTEGER CHECK (consent_accepted = 1)
+  );
+  CREATE INDEX IF NOT EXISTS samples_by_nickname ON samples(nickname COLLATE NOCASE);
+`);
+
+db.exec('BEGIN IMMEDIATE');
+const columns = db.prepare('PRAGMA table_info(samples)').all();
+if (!columns.some(column => column.name === 'hand')) {
+  db.exec("ALTER TABLE samples ADD COLUMN hand TEXT CHECK (hand IN ('left', 'right'))");
+}
+if (!columns.some(column => column.name === 'consent_accepted')) {
+  db.exec('ALTER TABLE samples ADD COLUMN consent_accepted INTEGER CHECK (consent_accepted = 1)');
+}
+db.exec('COMMIT');
+
+// Older databases require a value in the retired column. Zero marks a sample collected without rounds.
+const hasLegacyRound = columns.some(column => column.name === 'round');
+const insertSample = db.prepare(`
+  INSERT INTO samples (id, ${hasLegacyRound ? 'round, ' : ''}digit, nickname, hand, consent_accepted, source, created, fingerprint, pixels)
+  VALUES (?, ${hasLegacyRound ? '0, ' : ''}?, ?, ?, 1, ?, ?, ?, ?)
+`);
+
+const staticFiles = new Map([
+  ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
+  ['/translations.js', ['translations.js', 'text/javascript; charset=utf-8']],
+  ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+]);
+const json = (res, status, data) => {
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(data));
+};
+const problem = (res, status, code, error) => json(res, status, { code, error });
+const digest = value => createHash('sha256').update(value).digest();
+const validNickname = value => typeof value === 'string' && /^[\p{L}\p{N}][\p{L}\p{N} _'-]{0,23}$/u.test(value);
+const sameKey = value => Boolean(adminKey && typeof value === 'string' &&
+  timingSafeEqual(digest(value), digest(adminKey)));
+
+function pngChunk(name, data) {
+  const body = Buffer.concat([Buffer.from(name), data]);
+  const length = Buffer.alloc(4);
+  const checksum = Buffer.alloc(4);
+  length.writeUInt32BE(data.length);
+  checksum.writeUInt32BE(crc32(body));
+  return Buffer.concat([length, body, checksum]);
+}
+
+function png(pixels) {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(28, 0);
+  header.writeUInt32BE(28, 4);
+  header[8] = 8;
+  const rows = Buffer.alloc(28 * 29);
+  for (let y = 0; y < 28; y++) rows.set(pixels.subarray(y * 28, y * 28 + 28), y * 29 + 1);
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), pngChunk('IHDR', header),
+    pngChunk('IDAT', deflateSync(rows)), pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+function zip(files) {
+  const records = [];
+  const index = [];
+  let offset = 0;
+  for (const [path, data] of files) {
+    const name = Buffer.from(path);
+    const crc = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(33, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    const entry = Buffer.alloc(46);
+    entry.writeUInt32LE(0x02014b50);
+    entry.writeUInt16LE(20, 4);
+    entry.writeUInt16LE(20, 6);
+    entry.writeUInt16LE(33, 14);
+    entry.writeUInt32LE(crc, 16);
+    entry.writeUInt32LE(data.length, 20);
+    entry.writeUInt32LE(data.length, 24);
+    entry.writeUInt16LE(name.length, 28);
+    entry.writeUInt32LE(offset, 42);
+    records.push(local, name, data);
+    index.push(entry, name);
+    offset += local.length + name.length + data.length;
+  }
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50);
+  end.writeUInt16LE(files.length, 8);
+  end.writeUInt16LE(files.length, 10);
+  end.writeUInt32LE(index.reduce((sum, item) => sum + item.length, 0), 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...records, ...index, end]);
+}
+
+function leaderboard(nickname) {
+  const leaders = db.prepare(`
+    SELECT min(nickname) AS nickname, count(*) AS count FROM samples
+    GROUP BY nickname COLLATE NOCASE
+    ORDER BY count DESC, nickname COLLATE NOCASE LIMIT 10
+  `).all();
+  const counts = Array(10).fill(0);
+  for (const row of db.prepare('SELECT digit, count(*) AS count FROM samples GROUP BY digit').all()) {
+    counts[row.digit] = row.count;
+  }
+  let personalCounts = null;
+  let personalTotal = null;
+  if (validNickname(nickname)) {
+    personalCounts = Array(10).fill(0);
+    const rows = db.prepare(`
+      SELECT digit, count(*) AS count FROM samples
+      WHERE nickname = ? COLLATE NOCASE GROUP BY digit
+    `).all(nickname);
+    for (const { digit, count } of rows) personalCounts[digit] = count;
+    personalTotal = personalCounts.reduce((sum, count) => sum + count, 0);
+  }
+  return { counts, leaders, total: counts.reduce((sum, count) => sum + count, 0), personalTotal, personalCounts };
+}
+
+async function submit(req, res) {
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 4096) {
+      problem(res, 413, 'sampleTooLarge', 'Sample is too large.');
+      return;
+    }
+    chunks.push(chunk);
+  }
+  let sample;
+  try {
+    sample = JSON.parse(Buffer.concat(chunks));
+  } catch {
+    return problem(res, 400, 'invalidSample', 'Invalid sample.');
+  }
+  const { id, digit, nickname, hand, consentAccepted, source, pixels } = sample || {};
+  if (!validNickname(nickname) || !['left', 'right'].includes(hand) || consentAccepted !== true) {
+    return problem(res, 400, 'invalidContributor', 'Enter a nickname, choose your writing hand, and accept the dataset consent.');
+  }
+  if (typeof id !== 'string' || !/^[\da-f]{32}$/.test(id) ||
+      !Number.isInteger(digit) || digit < 0 || digit > 9 ||
+      !['canvas', 'paper'].includes(source) ||
+      typeof pixels !== 'string' || !/^[A-Za-z0-9+/]{1046}==$/.test(pixels)) {
+    return problem(res, 400, 'invalidDigit', 'Check the digit sample.');
+  }
+  const image = Buffer.from(pixels, 'base64');
+  if (image.filter(pixel => pixel > 40).length < 8) {
+    return problem(res, 400, 'faintDigit', 'The image is too faint. Try a thicker, darker line.');
+  }
+  // An identical retry can recover from a dropped response without counting twice.
+  const fingerprint = digest(image).toString('hex');
+  const existing = db.prepare('SELECT id, digit, nickname, hand, consent_accepted, source, fingerprint FROM samples WHERE id = ? OR fingerprint = ?').all(id, fingerprint);
+  if (existing.length) {
+    const [previous] = existing;
+    if (existing.length === 1 && previous.id === id &&
+        previous.digit === digit && previous.nickname === nickname && previous.hand === hand &&
+        previous.consent_accepted === 1 && previous.source === source &&
+        previous.fingerprint === fingerprint) return json(res, 200, leaderboard(nickname));
+    return problem(res, 409, 'duplicateDigit', 'This image was already contributed. Please write a fresh digit.');
+  }
+  insertSample.run(id, digit, nickname, hand, source, new Date().toISOString(), fingerprint, image);
+  return json(res, 201, leaderboard(nickname));
+}
+
+function exportDataset(req, res) {
+  if (!sameKey(req.headers.authorization?.replace(/^Bearer /, ''))) {
+    return problem(res, 401, 'invalidAdminKey', 'Check the administrator key.');
+  }
+  const rows = db.prepare('SELECT id, digit, nickname, hand, consent_accepted, source, created, pixels FROM samples ORDER BY digit, created, id').all();
+  const files = [];
+  const manifest = [];
+  for (let digit = 0; digit < 10; digit++) files.push([`${digit}/`, Buffer.alloc(0)]);
+  for (const { id, digit, nickname, hand, consent_accepted, source, created, pixels } of rows) {
+    const path = `${digit}/${id}.png`;
+    files.push([path, png(pixels)]);
+    const consentAccepted = consent_accepted === null ? null : consent_accepted === 1;
+    manifest.push({ id, path, digit, nickname, hand, consentAccepted, source, created });
+  }
+  files.push(['manifest.json', Buffer.from(JSON.stringify(manifest, null, 2))]);
+  if (files.length > 65535) return problem(res, 422, 'exportLimit', 'Dataset exceeds the ZIP export limit.');
+  const archive = zip(files);
+  res.writeHead(200, {
+    'Content-Type': 'application/zip',
+    'Content-Disposition': 'attachment; filename="digit-club-dataset.zip"',
+    'Cache-Control': 'no-store',
+  });
+  res.end(archive);
+}
+
+createServer(async (req, res) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' blob: data:; style-src 'self'; base-uri 'none'; frame-ancestors 'none'");
+  const { pathname, searchParams } = new URL(req.url, 'http://localhost');
+  try {
+    if (req.method === 'GET' && staticFiles.has(pathname)) {
+      const [file, mime] = staticFiles.get(pathname);
+      res.writeHead(200, { 'Content-Type': mime });
+      return res.end(readFileSync(new URL(`./public/${file}`, import.meta.url)));
+    }
+    if (req.method === 'GET' && pathname === '/api/leaderboard') {
+      return json(res, 200, leaderboard(searchParams.get('nickname')));
+    }
+    if (req.method === 'POST' && pathname === '/api/samples') return await submit(req, res);
+    if (req.method === 'GET' && pathname === '/api/export') return exportDataset(req, res);
+    return problem(res, 404, 'notFound', 'Page not found.');
+  } catch (error) {
+    console.error(error);
+    if (!res.headersSent) problem(res, 500, 'requestFailed', 'Something went wrong. Please try again.');
+    else res.destroy();
+  }
+}).listen(Number(process.env.PORT || 3000), '0.0.0.0', () => {
+  console.log(`Digit Club running on http://localhost:${process.env.PORT || 3000}`);
+});
