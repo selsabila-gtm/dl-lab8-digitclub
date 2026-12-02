@@ -114,6 +114,8 @@ small { display: block; margin-top: 5px; color: var(--muted); font-size: .875rem
 .live { background: var(--pink); color: #76244a; }
 .live[data-live=true]::before { content: "•"; margin-inline-end: 4px; }
 .leaderboard ol { list-style: none; margin: 14px 0 0; padding: 0; }
+.leaderboard-toggle { margin-top: 8px; padding: 2px 0; }
+.leaderboard-toggle[aria-expanded=false] + ol > li:nth-child(n+11) { display: none; }
 .leaderboard li { display: grid; grid-template-columns: 30px 1fr auto; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .rank { text-align: center; background: var(--yellow); border-radius: 6px; padding: 4px; font-size: .875rem; font-weight: 700; }
 .leaderboard .empty { padding: 13px; background: #fcf0f5; border-radius: 10px; }

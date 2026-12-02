@@ -13,12 +13,17 @@ const nicknamePattern = /^[\p{L}\p{N}][\p{L}\p{N} _'-]{0,23}$/u;
 let language = 'en';
 let contributor;
 let statsLoaded = false;
+let showAllLeaders = false;
 let digit;
 let source = 'canvas';
 let pointer;
 let pending;
 let submitting = false;
 let exporting = false;
+let checkingExport = false;
+let exportCheckFailed = false;
+let exportCooldownUntil = 0;
+let exportCooldownTimer;
 let latestRequest = 0;
 
 function translate(key, digit) {
@@ -192,11 +197,16 @@ for (let value = 0; value < 10; value++) {
   byId('digits').append(button);
 }
 
-function showStats(data) {
+function showStats(data, expanded) {
   showProgress(data.personalTotal, data.personalCounts);
   statsLoaded = true;
   if (digit === undefined) pickDigit(data.counts.indexOf(Math.min(...data.counts)));
   updateSubmitAvailability();
+  if (expanded !== showAllLeaders) {
+    refresh();
+    return;
+  }
+  byId('toggle-leaderboard').hidden = !data.hasMore;
   byId('leaders').replaceChildren(...data.leaders.map(({ nickname: name, count }, index) => {
     const row = document.createElement('li');
     const rank = document.createElement('span');
@@ -217,12 +227,15 @@ function showStats(data) {
 
 async function refresh() {
   const request = ++latestRequest;
-  const query = contributor ? `?${new URLSearchParams({ nickname: contributor.nickname })}` : '';
+  const expanded = showAllLeaders;
+  const query = new URLSearchParams();
+  if (contributor) query.set('nickname', contributor.nickname);
+  if (expanded) query.set('all', '1');
   try {
-    const response = await fetch(`/api/leaderboard${query}`, { signal: AbortSignal.timeout(5000) });
+    const response = await fetch(`/api/leaderboard${query.size ? `?${query}` : ''}`, { signal: AbortSignal.timeout(5000) });
     if (!response.ok) throw new Error();
     const data = await response.json();
-    if (request === latestRequest) showStats(data);
+    if (request === latestRequest) showStats(data, expanded);
   } catch {
     if (request !== latestRequest) return;
     setText(byId('live'), 'reconnecting');
@@ -231,6 +244,14 @@ async function refresh() {
     if (contributor && !byId('progress-note').hidden) setText(byId('progress-note'), 'progressReconnect');
   }
 }
+
+byId('toggle-leaderboard').addEventListener('click', event => {
+  showAllLeaders = !showAllLeaders;
+  const button = event.currentTarget;
+  button.setAttribute('aria-expanded', showAllLeaders);
+  setText(button, showAllLeaders ? 'leaderboardShowTop' : 'leaderboardSeeAll');
+  refresh();
+});
 
 function position(event) {
   const rect = canvas.getBoundingClientRect();
@@ -392,7 +413,8 @@ sampleForm.addEventListener('submit', async event => {
       const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
       pending = { id, digit: label, ...contributor, source: inputSource, pixels };
     }
-    const response = await fetch('/api/samples', {
+    const expanded = showAllLeaders;
+    const response = await fetch(expanded ? '/api/samples?all=1' : '/api/samples', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(pending),
@@ -401,7 +423,7 @@ sampleForm.addEventListener('submit', async event => {
     const data = await response.json();
     if (!response.ok) throw new Error(data.code || 'requestFailed');
     latestRequest++;
-    showStats(data);
+    showStats(data, expanded);
     clearSample();
     pickDigit(data.counts.indexOf(Math.min(...data.counts)));
     status('feedback', 'saved');
@@ -414,16 +436,57 @@ sampleForm.addEventListener('submit', async event => {
   }
 });
 
+function updateExportControls() {
+  const remaining = exportCooldownUntil - Date.now();
+  const locked = remaining > 0;
+  const disabled = exporting || checkingExport || exportCheckFailed || locked;
+  byId('download-export').disabled = disabled;
+  byId('key').disabled = disabled;
+  byId('cancel-export').disabled = exporting;
+  clearTimeout(exportCooldownTimer);
+  if (locked) {
+    status('export-status', 'exportKeyCooldown', true);
+    exportCooldownTimer = setTimeout(() => {
+      if (exportDialog.open) checkExportStatus();
+      else updateExportControls();
+    }, remaining);
+  } else if (byId('export-status').dataset.i18n === 'exportKeyCooldown') {
+    status('export-status', '');
+  }
+}
+
+async function checkExportStatus() {
+  if (checkingExport) return;
+  checkingExport = true;
+  exportCheckFailed = false;
+  status('export-status', 'checkingExport');
+  updateExportControls();
+  try {
+    const response = await fetch('/api/export/status', { signal: AbortSignal.timeout(5000) });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.code === 'exportNotConfigured' ? data.code : 'exportCheckFailed');
+    const { retryAfter } = data;
+    exportCooldownUntil = Date.now() + retryAfter * 1000;
+    status('export-status', '');
+  } catch (error) {
+    exportCheckFailed = true;
+    status('export-status', error.message === 'exportNotConfigured' ? error.message : 'exportCheckFailed', true);
+  } finally {
+    checkingExport = false;
+    updateExportControls();
+  }
+}
+
 byId('admin').addEventListener('click', () => {
   byId('key').value = '';
-  status('export-status', '');
+  checkExportStatus();
   exportDialog.showModal();
 });
 byId('cancel-export').addEventListener('click', () => exportDialog.close());
 exportDialog.addEventListener('cancel', event => { if (exporting) event.preventDefault(); });
 byId('export-form').addEventListener('submit', async event => {
   event.preventDefault();
-  if (exporting) return;
+  if (byId('download-export').disabled) return;
   const key = byId('key');
   if (!key.value.trim()) {
     status('export-status', 'keyRequired', true);
@@ -431,14 +494,18 @@ byId('export-form').addEventListener('submit', async event => {
     return;
   }
   exporting = true;
-  const button = event.submitter;
-  button.disabled = byId('cancel-export').disabled = true;
+  updateExportControls();
   status('export-status', 'preparingZip');
   try {
     const response = await fetch('/api/export', {
       headers: { Authorization: `Bearer ${key.value}` },
       signal: AbortSignal.timeout(30000),
     });
+    if (response.status === 429) {
+      const seconds = Number(response.headers.get('Retry-After')) || 900;
+      exportCooldownUntil = Date.now() + Math.min(Math.max(seconds, 1), 900) * 1000;
+      return;
+    }
     if (!response.ok) throw new Error((await response.json()).code || 'requestFailed');
     const url = URL.createObjectURL(await response.blob());
     const link = document.createElement('a');
@@ -452,7 +519,7 @@ byId('export-form').addEventListener('submit', async event => {
     status('export-status', error.message, true);
   } finally {
     exporting = false;
-    button.disabled = byId('cancel-export').disabled = false;
+    updateExportControls();
   }
 });
 

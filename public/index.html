@@ -91,6 +91,7 @@
         <section class="card leaderboard" id="leaderboard" aria-labelledby="leaderboard-title">
           <div class="section-head"><h2 id="leaderboard-title" data-i18n="leaderboard">Leaderboard</h2><span class="live" id="live" data-i18n="connecting">Connecting</span></div>
           <p data-i18n="leaderboardDescription">Most digits contributed overall.</p>
+          <button class="text-button leaderboard-toggle" type="button" id="toggle-leaderboard" aria-expanded="false" aria-controls="leaders" data-i18n="leaderboardSeeAll" hidden>See all</button>
           <ol id="leaders"></ol>
           <p class="empty" id="empty" data-i18n="leaderboardLoading">Loading contributors…</p>
         </section>
@@ -138,7 +139,7 @@
       <p data-i18n="exportDescription">Download labeled PNG images and the contribution manifest.</p>
       <label for="key" data-i18n="adminKey">Administrator key</label>
       <input type="password" id="key" required dir="ltr" autocomplete="off">
-      <div class="actions"><button type="button" class="quiet" id="cancel-export" data-i18n="cancel">Cancel</button><button class="primary" data-i18n="download">Download ZIP</button></div>
+      <div class="actions"><button type="button" class="quiet" id="cancel-export" data-i18n="cancel">Cancel</button><button class="primary" type="submit" id="download-export" data-i18n="download" disabled>Download ZIP</button></div>
       <p class="feedback" id="export-status" role="status"></p>
     </form>
   </dialog>

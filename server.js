@@ -1,12 +1,16 @@
 import { createServer } from 'node:http';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { isIP } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { crc32, deflateSync } from 'node:zlib';
 
 const directory = process.env.DATA_DIR || process.env.RAILWAY_VOLUME_MOUNT_PATH || 'data';
 const adminKey = process.env.ADMIN_KEY;
+const onRailway = Boolean(process.env.RAILWAY_ENVIRONMENT_ID);
+const maxExportFailures = 5;
+const exportCooldown = 15 * 60 * 1000;
 mkdirSync(directory, { recursive: true });
 const db = new DatabaseSync(join(directory, 'digits.sqlite'));
 db.exec(`
@@ -20,6 +24,10 @@ db.exec(`
     consent_accepted INTEGER CHECK (consent_accepted = 1)
   );
   CREATE INDEX IF NOT EXISTS samples_by_exact_nickname ON samples(nickname COLLATE BINARY);
+  CREATE TABLE IF NOT EXISTS export_attempts (
+    client TEXT PRIMARY KEY, failures INTEGER NOT NULL, expires INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS export_attempts_by_expiry ON export_attempts(expires);
 `);
 
 db.exec('BEGIN IMMEDIATE');
@@ -116,12 +124,15 @@ function zip(files) {
   return Buffer.concat([...records, ...index, end]);
 }
 
-function leaderboard(nickname) {
-  const leaders = db.prepare(`
+function leaderboard(nickname, showAll) {
+  const limit = 10;
+  const rankings = db.prepare(`
     SELECT nickname, count(*) AS count FROM samples
     GROUP BY nickname COLLATE BINARY
-    ORDER BY count DESC, nickname COLLATE BINARY LIMIT 10
-  `).all();
+    ORDER BY count DESC, nickname COLLATE BINARY LIMIT ?
+  `).all(showAll ? -1 : limit + 1);
+  const hasMore = rankings.length > limit;
+  const leaders = showAll ? rankings : rankings.slice(0, limit);
   const counts = Array(10).fill(0);
   for (const row of db.prepare('SELECT digit, count(*) AS count FROM samples GROUP BY digit').all()) {
     counts[row.digit] = row.count;
@@ -137,7 +148,7 @@ function leaderboard(nickname) {
     for (const { digit, count } of rows) personalCounts[digit] = count;
     personalTotal = personalCounts.reduce((sum, count) => sum + count, 0);
   }
-  return { counts, leaders, total: counts.reduce((sum, count) => sum + count, 0), personalTotal, personalCounts };
+  return { counts, leaders, hasMore, total: counts.reduce((sum, count) => sum + count, 0), personalTotal, personalCounts };
 }
 
 async function readPayload(req, res) {
@@ -159,7 +170,7 @@ async function readPayload(req, res) {
   return null;
 }
 
-async function submit(req, res) {
+async function submit(req, res, showAll) {
   const sample = await readPayload(req, res);
   if (!sample) return;
   const { nickname, id, digit, hand, consentAccepted, source, pixels } = sample;
@@ -184,17 +195,74 @@ async function submit(req, res) {
     if (existing.length === 1 && previous.id === id &&
         previous.digit === digit && previous.nickname === nickname && previous.hand === hand &&
         previous.consent_accepted === 1 && previous.source === source &&
-        previous.fingerprint === fingerprint) return json(res, 200, leaderboard(nickname));
+        previous.fingerprint === fingerprint) return json(res, 200, leaderboard(nickname, showAll));
     return problem(res, 409, 'duplicateDigit', 'This image was already contributed. Please write a fresh digit.');
   }
   insertSample.run(id, digit, nickname, hand, source, new Date().toISOString(), fingerprint, image);
-  return json(res, 201, leaderboard(nickname));
+  return json(res, 201, leaderboard(nickname, showAll));
+}
+
+function exportClient(req) {
+  const forwardedIp = req.headers['x-real-ip'];
+  const ip = onRailway && typeof forwardedIp === 'string' && isIP(forwardedIp)
+    ? forwardedIp
+    : req.socket.remoteAddress || 'unknown';
+  return createHmac('sha256', adminKey).update(ip).digest('hex');
+}
+
+function exportAttempt(client, now) {
+  return db.prepare('SELECT failures, expires FROM export_attempts WHERE client = ? AND expires > ?').get(client, now);
+}
+
+function exportStatus(req, res) {
+  if (!adminKey) return problem(res, 503, 'exportNotConfigured', 'Dataset export is unavailable because the administrator key is not configured.');
+  const now = Date.now();
+  const attempt = exportAttempt(exportClient(req), now);
+  const retryAfter = attempt?.failures >= maxExportFailures ? Math.ceil((attempt.expires - now) / 1000) : 0;
+  return json(res, 200, { retryAfter });
+}
+
+function canExport(req, res) {
+  if (!adminKey) {
+    problem(res, 503, 'exportNotConfigured', 'Dataset export is unavailable because the administrator key is not configured.');
+    return false;
+  }
+  const key = req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
+  if (!key) {
+    problem(res, 401, 'invalidAdminKey', 'Check the administrator key.');
+    return false;
+  }
+  const client = exportClient(req);
+  const now = Date.now();
+  const attempt = exportAttempt(client, now);
+  if (attempt?.failures >= maxExportFailures) {
+    return exportCooldownResponse(res, attempt.expires - now);
+  }
+  if (sameKey(key)) {
+    if (attempt) db.prepare('DELETE FROM export_attempts WHERE client = ?').run(client);
+    return true;
+  }
+
+  const failures = (attempt?.failures ?? 0) + 1;
+  const expires = failures >= maxExportFailures ? now + exportCooldown : (attempt?.expires ?? now + exportCooldown);
+  db.prepare('DELETE FROM export_attempts WHERE expires <= ?').run(now);
+  db.prepare(`
+    INSERT INTO export_attempts (client, failures, expires) VALUES (?, ?, ?)
+    ON CONFLICT(client) DO UPDATE SET failures = excluded.failures, expires = excluded.expires
+  `).run(client, failures, expires);
+  if (failures >= maxExportFailures) return exportCooldownResponse(res, expires - now);
+  problem(res, 401, 'invalidAdminKey', 'Check the administrator key.');
+  return false;
+}
+
+function exportCooldownResponse(res, remaining) {
+  res.setHeader('Retry-After', Math.ceil(remaining / 1000));
+  problem(res, 429, 'exportKeyCooldown', 'Too many incorrect attempts. Wait up to 15 minutes before trying again.');
+  return false;
 }
 
 function exportDataset(req, res) {
-  if (!sameKey(req.headers.authorization?.replace(/^Bearer /, ''))) {
-    return problem(res, 401, 'invalidAdminKey', 'Check the administrator key.');
-  }
+  if (!canExport(req, res)) return;
   const rows = db.prepare('SELECT id, digit, nickname, hand, consent_accepted, source, created, pixels FROM samples ORDER BY digit, created, id').all();
   const files = [];
   const manifest = [];
@@ -227,10 +295,11 @@ createServer(async (req, res) => {
       return res.end(readFileSync(new URL(`./public/${file}`, import.meta.url)));
     }
     if (req.method === 'GET' && pathname === '/api/leaderboard') {
-      return json(res, 200, leaderboard(searchParams.get('nickname')));
+      return json(res, 200, leaderboard(searchParams.get('nickname'), searchParams.get('all') === '1'));
     }
-    if (req.method === 'POST' && pathname === '/api/samples') return await submit(req, res);
+    if (req.method === 'POST' && pathname === '/api/samples') return await submit(req, res, searchParams.get('all') === '1');
     if (req.method === 'GET' && pathname === '/api/export') return exportDataset(req, res);
+    if (req.method === 'GET' && pathname === '/api/export/status') return exportStatus(req, res);
     return problem(res, 404, 'notFound', 'Page not found.');
   } catch (error) {
     console.error(error);
