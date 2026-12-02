@@ -41,6 +41,7 @@ const insertSample = db.prepare(`
 
 const staticFiles = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/favicon.png', ['favicon.png', 'image/png']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
   ['/translations.js', ['translations.js', 'text/javascript; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
