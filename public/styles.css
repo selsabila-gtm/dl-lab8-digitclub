@@ -99,6 +99,7 @@ small { display: block; margin-top: 5px; color: var(--muted); font-size: .875rem
 .file-name { max-width: 100%; overflow-wrap: anywhere; font-size: .875rem; }
 .actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 13px; }
 .actions button { padding: 9px 15px; border-radius: 10px; }
+.export-actions { flex-wrap: wrap; }
 .primary { border: 1px solid #e5aac6; background: var(--pink); color: #62203f; font-weight: 760; }
 .primary:hover, .quiet:hover { filter: brightness(.96); }
 .feedback { font-size: .9rem; }
@@ -124,6 +125,7 @@ small { display: block; margin-top: 5px; color: var(--muted); font-size: .875rem
 dialog { width: min(440px, calc(100% - 32px)); padding: 24px; border: 1px solid var(--line); border-radius: 20px; background: var(--paper); color: var(--ink); }
 dialog::backdrop { background: #35212a88; }
 dialog p { margin-bottom: 10px; }
+.export-countdown { color: var(--rose); font-size: 1.25rem; font-weight: 750; font-variant-numeric: tabular-nums; text-align: center; }
 [dir=rtl] { font-family: Tahoma, Arial, sans-serif; }
 [dir=rtl] h1 { font-family: inherit; font-size: clamp(2.25rem, 6vw, 4.5rem); line-height: 1.2; }
 [dir=rtl] h1, [dir=rtl] h2 { letter-spacing: normal; }

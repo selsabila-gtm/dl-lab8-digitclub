@@ -10,7 +10,9 @@ const directory = process.env.DATA_DIR || process.env.RAILWAY_VOLUME_MOUNT_PATH 
 const adminKey = process.env.ADMIN_KEY;
 const onRailway = Boolean(process.env.RAILWAY_ENVIRONMENT_ID);
 const maxExportFailures = 5;
-const exportCooldown = 15 * 60 * 1000;
+const exportAttemptWindow = 15 * 60 * 1000;
+const maxExportCooldown = 24 * 60 * 60 * 1000;
+const exportHistoryWindow = 24 * 60 * 60 * 1000;
 mkdirSync(directory, { recursive: true });
 const db = new DatabaseSync(join(directory, 'digits.sqlite'));
 db.exec(`
@@ -25,7 +27,8 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS samples_by_exact_nickname ON samples(nickname COLLATE BINARY);
   CREATE TABLE IF NOT EXISTS export_attempts (
-    client TEXT PRIMARY KEY, failures INTEGER NOT NULL, expires INTEGER NOT NULL
+    client TEXT PRIMARY KEY, failures INTEGER NOT NULL, expires INTEGER NOT NULL,
+    lockouts INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS export_attempts_by_expiry ON export_attempts(expires);
 `);
@@ -37,6 +40,10 @@ if (!columns.some(column => column.name === 'hand')) {
 }
 if (!columns.some(column => column.name === 'consent_accepted')) {
   db.exec('ALTER TABLE samples ADD COLUMN consent_accepted INTEGER CHECK (consent_accepted = 1)');
+}
+if (!db.prepare('PRAGMA table_info(export_attempts)').all().some(column => column.name === 'lockouts')) {
+  db.exec('ALTER TABLE export_attempts ADD COLUMN lockouts INTEGER NOT NULL DEFAULT 0');
+  db.prepare('UPDATE export_attempts SET lockouts = 1 WHERE failures >= ?').run(maxExportFailures);
 }
 db.exec('COMMIT');
 
@@ -133,10 +140,7 @@ function leaderboard(nickname, showAll) {
   `).all(showAll ? -1 : limit + 1);
   const hasMore = rankings.length > limit;
   const leaders = showAll ? rankings : rankings.slice(0, limit);
-  const counts = Array(10).fill(0);
-  for (const row of db.prepare('SELECT digit, count(*) AS count FROM samples GROUP BY digit').all()) {
-    counts[row.digit] = row.count;
-  }
+  const total = db.prepare('SELECT count(*) AS count FROM samples').get().count;
   let personalCounts = null;
   let personalTotal = null;
   if (validNickname(nickname)) {
@@ -148,7 +152,7 @@ function leaderboard(nickname, showAll) {
     for (const { digit, count } of rows) personalCounts[digit] = count;
     personalTotal = personalCounts.reduce((sum, count) => sum + count, 0);
   }
-  return { counts, leaders, hasMore, total: counts.reduce((sum, count) => sum + count, 0), personalTotal, personalCounts };
+  return { leaders, hasMore, total, personalTotal, personalCounts };
 }
 
 async function readPayload(req, res) {
@@ -210,15 +214,17 @@ function exportClient(req) {
   return createHmac('sha256', adminKey).update(ip).digest('hex');
 }
 
-function exportAttempt(client, now) {
-  return db.prepare('SELECT failures, expires FROM export_attempts WHERE client = ? AND expires > ?').get(client, now);
+function exportAttempt(client) {
+  return db.prepare('SELECT failures, expires, lockouts FROM export_attempts WHERE client = ?').get(client);
 }
 
 function exportStatus(req, res) {
   if (!adminKey) return problem(res, 503, 'exportNotConfigured', 'Dataset export is unavailable because the administrator key is not configured.');
   const now = Date.now();
-  const attempt = exportAttempt(exportClient(req), now);
-  const retryAfter = attempt?.failures >= maxExportFailures ? Math.ceil((attempt.expires - now) / 1000) : 0;
+  const attempt = exportAttempt(exportClient(req));
+  const retryAfter = attempt?.failures >= maxExportFailures
+    ? Math.max(0, Math.ceil((attempt.expires - now) / 1000))
+    : 0;
   return json(res, 200, { retryAfter });
 }
 
@@ -234,8 +240,9 @@ function canExport(req, res) {
   }
   const client = exportClient(req);
   const now = Date.now();
-  const attempt = exportAttempt(client, now);
-  if (attempt?.failures >= maxExportFailures) {
+  const attempt = exportAttempt(client);
+  const active = attempt && attempt.expires > now;
+  if (active && attempt.failures >= maxExportFailures) {
     return exportCooldownResponse(res, attempt.expires - now);
   }
   if (sameKey(key)) {
@@ -243,22 +250,36 @@ function canExport(req, res) {
     return true;
   }
 
-  const failures = (attempt?.failures ?? 0) + 1;
-  const expires = failures >= maxExportFailures ? now + exportCooldown : (attempt?.expires ?? now + exportCooldown);
-  db.prepare('DELETE FROM export_attempts WHERE expires <= ?').run(now);
+  const failures = (active ? attempt.failures : 0) + 1;
+  const locked = failures >= maxExportFailures;
+  const resetBefore = now - exportHistoryWindow;
+  const previousLockouts = attempt && attempt.expires > resetBefore ? attempt.lockouts : 0;
+  const lockouts = previousLockouts + Number(locked);
+  const cooldown = Math.min(maxExportCooldown, exportAttemptWindow * 2 ** previousLockouts);
+  const expires = locked ? now + cooldown : (active ? attempt.expires : now + exportAttemptWindow);
+  db.prepare('DELETE FROM export_attempts WHERE expires <= ? AND (lockouts = 0 OR expires <= ?)').run(now, resetBefore);
   db.prepare(`
-    INSERT INTO export_attempts (client, failures, expires) VALUES (?, ?, ?)
-    ON CONFLICT(client) DO UPDATE SET failures = excluded.failures, expires = excluded.expires
-  `).run(client, failures, expires);
-  if (failures >= maxExportFailures) return exportCooldownResponse(res, expires - now);
+    INSERT INTO export_attempts (client, failures, expires, lockouts) VALUES (?, ?, ?, ?)
+    ON CONFLICT(client) DO UPDATE SET failures = excluded.failures, expires = excluded.expires, lockouts = excluded.lockouts
+  `).run(client, failures, expires, lockouts);
+  if (locked) return exportCooldownResponse(res, expires - now);
   problem(res, 401, 'invalidAdminKey', 'Check the administrator key.');
   return false;
 }
 
 function exportCooldownResponse(res, remaining) {
   res.setHeader('Retry-After', Math.ceil(remaining / 1000));
-  problem(res, 429, 'exportKeyCooldown', 'Too many incorrect attempts. Wait up to 15 minutes before trying again.');
+  problem(res, 429, 'exportKeyCooldown', 'Too many incorrect attempts. Try again when the cooldown ends.');
   return false;
+}
+
+function datasetCounts(req, res) {
+  if (!canExport(req, res)) return;
+  const counts = Array(10).fill(0);
+  for (const { digit, count } of db.prepare('SELECT digit, count(*) AS count FROM samples GROUP BY digit').all()) {
+    counts[digit] = count;
+  }
+  return json(res, 200, { counts });
 }
 
 function exportDataset(req, res) {
@@ -300,6 +321,7 @@ createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/samples') return await submit(req, res, searchParams.get('all') === '1');
     if (req.method === 'GET' && pathname === '/api/export') return exportDataset(req, res);
     if (req.method === 'GET' && pathname === '/api/export/status') return exportStatus(req, res);
+    if (req.method === 'GET' && pathname === '/api/export/counts') return datasetCounts(req, res);
     return problem(res, 404, 'notFound', 'Page not found.');
   } catch (error) {
     console.error(error);

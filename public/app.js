@@ -105,12 +105,8 @@ function openContributor() {
   contributorDialog.showModal();
 }
 
-function showProgress(total, counts) {
-  const known = Number.isInteger(total);
-  const breakdown = byId('personal-counts');
-  byId('personal-progress').hidden = !known;
-  byId('progress-note').hidden = known;
-  breakdown.hidden = !known || !Array.isArray(counts);
+function showDigitCounts(breakdown, counts) {
+  breakdown.hidden = !Array.isArray(counts);
   breakdown.replaceChildren(...(breakdown.hidden ? [] : counts.map((count, digit) => {
     const item = document.createElement('li');
     const label = document.createElement('span');
@@ -121,6 +117,13 @@ function showProgress(total, counts) {
     item.append(label, value);
     return item;
   })));
+}
+
+function showProgress(total, counts) {
+  const known = Number.isInteger(total);
+  byId('personal-progress').hidden = !known;
+  byId('progress-note').hidden = known;
+  showDigitCounts(byId('personal-counts'), counts);
   if (known) {
     byId('personal-total').textContent = total;
     setText(byId('personal-unit'), total === 1 ? 'oneSubmission' : 'manySubmissions');
@@ -196,11 +199,11 @@ for (let value = 0; value < 10; value++) {
   });
   byId('digits').append(button);
 }
+pickDigit(0);
 
 function showStats(data, expanded) {
   showProgress(data.personalTotal, data.personalCounts);
   statsLoaded = true;
-  if (digit === undefined) pickDigit(data.counts.indexOf(Math.min(...data.counts)));
   updateSubmitAvailability();
   if (expanded !== showAllLeaders) {
     refresh();
@@ -425,7 +428,7 @@ sampleForm.addEventListener('submit', async event => {
     latestRequest++;
     showStats(data, expanded);
     clearSample();
-    pickDigit(data.counts.indexOf(Math.min(...data.counts)));
+    pickDigit((label + 1) % 10);
     status('feedback', 'saved');
   } catch (error) {
     const message = ['TimeoutError', 'TypeError'].includes(error.name) ? 'retrySubmit' : error.message;
@@ -441,18 +444,28 @@ function updateExportControls() {
   const locked = remaining > 0;
   const disabled = exporting || checkingExport || exportCheckFailed || locked;
   byId('download-export').disabled = disabled;
+  byId('view-dataset-counts').disabled = disabled;
   byId('key').disabled = disabled;
   byId('cancel-export').disabled = exporting;
+  const countdown = byId('export-countdown');
+  countdown.hidden = !locked;
   clearTimeout(exportCooldownTimer);
   if (locked) {
-    status('export-status', 'exportKeyCooldown', true);
-    exportCooldownTimer = setTimeout(() => {
-      if (exportDialog.open) checkExportStatus();
-      else updateExportControls();
-    }, remaining);
+    if (byId('export-status').dataset.i18n !== 'exportKeyCooldown') {
+      status('export-status', 'exportKeyCooldown', true);
+    }
+    const seconds = Math.ceil(remaining / 1000);
+    countdown.textContent = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+      .map(part => String(part).padStart(2, '0')).join(':');
+    exportCooldownTimer = setTimeout(updateExportCountdown, exportDialog.open ? (remaining % 1000 || 1000) : remaining);
   } else if (byId('export-status').dataset.i18n === 'exportKeyCooldown') {
     status('export-status', '');
   }
+}
+
+function updateExportCountdown() {
+  if (Date.now() >= exportCooldownUntil && exportDialog.open) checkExportStatus();
+  else updateExportControls();
 }
 
 async function checkExportStatus() {
@@ -484,6 +497,12 @@ byId('admin').addEventListener('click', () => {
 });
 byId('cancel-export').addEventListener('click', () => exportDialog.close());
 exportDialog.addEventListener('cancel', event => { if (exporting) event.preventDefault(); });
+exportDialog.addEventListener('close', () => {
+  byId('key').value = '';
+  byId('dataset-count-panel').hidden = true;
+  showDigitCounts(byId('dataset-counts'), null);
+  updateExportControls();
+});
 byId('export-form').addEventListener('submit', async event => {
   event.preventDefault();
   if (byId('download-export').disabled) return;
@@ -495,18 +514,28 @@ byId('export-form').addEventListener('submit', async event => {
   }
   exporting = true;
   updateExportControls();
-  status('export-status', 'preparingZip');
+  const viewingCounts = event.submitter === byId('view-dataset-counts');
+  byId('dataset-count-panel').hidden = true;
+  showDigitCounts(byId('dataset-counts'), null);
+  status('export-status', viewingCounts ? 'loadingDatasetCounts' : 'preparingZip');
   try {
-    const response = await fetch('/api/export', {
+    const response = await fetch(viewingCounts ? '/api/export/counts' : '/api/export', {
       headers: { Authorization: `Bearer ${key.value}` },
       signal: AbortSignal.timeout(30000),
     });
     if (response.status === 429) {
       const seconds = Number(response.headers.get('Retry-After')) || 900;
-      exportCooldownUntil = Date.now() + Math.min(Math.max(seconds, 1), 900) * 1000;
+      exportCooldownUntil = Date.now() + Math.max(seconds, 1) * 1000;
       return;
     }
     if (!response.ok) throw new Error((await response.json()).code || 'requestFailed');
+    if (viewingCounts) {
+      const { counts } = await response.json();
+      showDigitCounts(byId('dataset-counts'), counts);
+      byId('dataset-count-panel').hidden = false;
+      status('export-status', 'datasetCountsLoaded');
+      return;
+    }
     const url = URL.createObjectURL(await response.blob());
     const link = document.createElement('a');
     link.href = url;

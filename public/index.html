@@ -139,8 +139,17 @@
       <p data-i18n="exportDescription">Download labeled PNG images and the contribution manifest.</p>
       <label for="key" data-i18n="adminKey">Administrator key</label>
       <input type="password" id="key" required dir="ltr" autocomplete="off">
-      <div class="actions"><button type="button" class="quiet" id="cancel-export" data-i18n="cancel">Cancel</button><button class="primary" type="submit" id="download-export" data-i18n="download" disabled>Download ZIP</button></div>
+      <div class="actions export-actions">
+        <button type="button" class="quiet" id="cancel-export" data-i18n="cancel">Cancel</button>
+        <button class="primary" type="submit" id="download-export" data-i18n="download" disabled>Download ZIP</button>
+        <button class="quiet" type="submit" id="view-dataset-counts" data-i18n="viewDatasetCounts" disabled>View digit counts</button>
+      </div>
       <p class="feedback" id="export-status" role="status"></p>
+      <p class="export-countdown" id="export-countdown" role="timer" aria-label="Time until you can export again" data-i18n-label="exportTimeRemaining" dir="ltr" hidden></p>
+      <section id="dataset-count-panel" aria-labelledby="dataset-count-title" hidden>
+        <h3 id="dataset-count-title" data-i18n="datasetCountTitle">Submissions per digit · All users</h3>
+        <ul class="personal-counts" id="dataset-counts" role="list"></ul>
+      </section>
     </form>
   </dialog>
 </body>
