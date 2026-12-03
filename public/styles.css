@@ -116,7 +116,12 @@ small { display: block; margin-top: 5px; color: var(--muted); font-size: .875rem
 .folder-icon::before { content: ""; position: absolute; inset-inline-start: 0; top: -4px; width: 10px; height: 5px; border-radius: 2px 2px 0 0; background: #e9be53; }
 .folder-total { padding: 2px 8px; background: var(--yellow); border-radius: 8px; font-weight: 700; }
 .sample-gallery { list-style: none; margin: 6px 0; padding: 0; }
-.sample-gallery li { background: #fcf5f8; }
+.sample-gallery li { position: relative; background: #fcf5f8; }
+.sample-gallery li:has(.sample-select input:checked) { border-color: var(--rose); background: var(--pink); }
+.sample-select { position: absolute; inset-block-start: 3px; inset-inline-start: 3px; padding: 3px; border-radius: 5px; background: var(--paper); cursor: pointer; }
+.sample-select input, #select-sample-folder { accent-color: var(--rose); }
+.sample-select input { display: block; width: 16px; height: 16px; margin: 0; cursor: pointer; }
+.sample-selection-count { color: var(--muted); font-size: .875rem; }
 .sample-gallery img { display: block; width: 70px; height: 70px; image-rendering: pixelated; border-radius: 6px; background: #000; }
 .sample-gallery bdi, .sample-gallery time { font-size: .875rem; overflow-wrap: anywhere; }
 .sample-gallery time { color: var(--muted); }

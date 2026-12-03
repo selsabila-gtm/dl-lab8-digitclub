@@ -29,6 +29,8 @@ let exportCooldownUntil = 0;
 let exportCooldownTimer;
 let galleryPage;
 let folderMode = 'digit';
+let allSamplesSelected = false;
+const selectionIds = new Set();
 let latestRequest = 0;
 
 function translate(key, value) {
@@ -557,7 +559,7 @@ function clearSampleBrowser() {
   byId('sample-folders').replaceChildren();
   byId('sample-gallery').replaceChildren();
   galleryPage = undefined;
-  byId('select-sample-folder').checked = false;
+  resetSampleSelection();
   updateBulkActions();
 }
 
@@ -597,13 +599,13 @@ function showFolders(mode, entries) {
   byId('sample-folder-total').hidden = true;
   byId('back-to-folders').hidden = true;
   byId('dataset-browser').hidden = false;
-  byId('select-sample-folder').checked = false;
+  resetSampleSelection();
   updateBulkActions();
 }
 
 function showSamplePage(folder, { samples, total, selection, page, pages }) {
   if (galleryPage?.folder !== folder || galleryPage?.selection !== selection) {
-    byId('select-sample-folder').checked = false;
+    resetSampleSelection();
   }
   galleryPage = { folder, page, total, selection };
   const title = byId('dataset-browser-title');
@@ -623,6 +625,20 @@ function showSamplePage(folder, { samples, total, selection, page, pages }) {
   const dateFormat = new Intl.DateTimeFormat(language, { dateStyle: 'short', timeStyle: 'short' });
   gallery.replaceChildren(...samples.map(sample => {
     const item = document.createElement('li');
+    const selectionLabel = document.createElement('label');
+    selectionLabel.className = 'sample-select';
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.dataset.sampleId = sample.id;
+    const selectionText = document.createElement('span');
+    selectionText.className = 'visually-hidden';
+    setText(selectionText, 'selectSample');
+    selectionLabel.append(checkbox, selectionText);
+    checkbox.addEventListener('change', () => {
+      if (checkbox.checked !== allSamplesSelected) selectionIds.add(sample.id);
+      else selectionIds.delete(sample.id);
+      updateBulkActions();
+    });
     const image = document.createElement('img');
     image.src = `data:image/png;base64,${sample.image}`;
     image.alt = translate('digitLabel', sample.digit);
@@ -641,7 +657,7 @@ function showSamplePage(folder, { samples, total, selection, page, pages }) {
     remove.addEventListener('click', () => {
       if (window.confirm(translate('confirmSampleDelete'))) openSamplePage(folder, page, sample.id);
     });
-    item.append(image);
+    item.append(selectionLabel, image);
     if (folder.mode === 'nickname') item.append(label);
     item.append(name, time, remove);
     return item;
@@ -677,12 +693,35 @@ function openSamplePage(folder, page, id) {
   }, id ? 'DELETE' : 'GET');
 }
 
+function resetSampleSelection() {
+  allSamplesSelected = false;
+  selectionIds.clear();
+}
+
+function selectedSampleCount() {
+  return allSamplesSelected ? galleryPage.total - selectionIds.size : selectionIds.size;
+}
+
 function updateBulkActions() {
-  const hasSamples = galleryPage?.total > 0;
-  const selected = hasSamples && byId('select-sample-folder').checked;
-  byId('sample-bulk-actions').hidden = !hasSamples;
-  byId('export-selected-samples').disabled = !selected;
-  byId('delete-selected-samples').disabled = !selected;
+  const total = galleryPage?.total || 0;
+  const selected = selectedSampleCount();
+  const master = byId('select-sample-folder');
+  master.checked = total > 0 && selected === total;
+  master.indeterminate = selected > 0 && selected < total;
+  byId('selected-sample-count').textContent = selected;
+  byId('sample-bulk-actions').hidden = total === 0;
+  byId('export-selected-samples').disabled = selected === 0;
+  byId('delete-selected-samples').disabled = selected === 0;
+  for (const checkbox of byId('sample-gallery').querySelectorAll('input[data-sample-id]')) {
+    checkbox.checked = selectionIds.has(checkbox.dataset.sampleId) !== allSamplesSelected;
+  }
+}
+
+function selectedSamplesRequest(loadingMessage, onSuccess, method) {
+  const { folder, page, selection } = galleryPage;
+  const query = new URLSearchParams({ [folder.mode]: folder.value, page });
+  const payload = { all: allSamplesSelected, ids: [...selectionIds], selection };
+  return runAdminAction(`/api/export/samples/selection?${query}`, loadingMessage, onSuccess, method, payload);
 }
 
 async function downloadArchive(response) {
@@ -700,29 +739,30 @@ byId('folders-by-nickname').addEventListener('click', () => openFolders('nicknam
 byId('back-to-folders').addEventListener('click', () => openFolders(folderMode));
 byId('previous-sample-page').addEventListener('click', () => openSamplePage(galleryPage.folder, galleryPage.page - 1));
 byId('next-sample-page').addEventListener('click', () => openSamplePage(galleryPage.folder, galleryPage.page + 1));
-byId('select-sample-folder').addEventListener('change', updateBulkActions);
+byId('select-sample-folder').addEventListener('change', event => {
+  resetSampleSelection();
+  allSamplesSelected = event.currentTarget.checked;
+  updateBulkActions();
+});
 byId('export-selected-samples').addEventListener('click', () => {
   if (byId('export-selected-samples').disabled) return;
-  const { folder, selection } = galleryPage;
-  const query = new URLSearchParams({ [folder.mode]: folder.value, selection });
-  return runAdminAction(`/api/export?${query}`, 'preparingZip', async response => {
+  return selectedSamplesRequest('preparingZip', async response => {
     await downloadArchive(response);
     status('export-status', '');
-  });
+  }, 'POST');
 });
 byId('delete-selected-samples').addEventListener('click', () => {
   if (byId('delete-selected-samples').disabled) return;
-  const { folder, selection, total } = galleryPage;
-  if (!window.confirm(translate('confirmFolderDelete', total))) return;
-  const query = new URLSearchParams({ [folder.mode]: folder.value, selection });
-  return runAdminAction(`/api/export/samples?${query}`, 'deletingSelectedSamples', async response => {
+  const { folder } = galleryPage;
+  if (!window.confirm(translate('confirmSelectedDelete', selectedSampleCount()))) return;
+  return selectedSamplesRequest('deletingSelectedSamples', async response => {
     showSamplePage(folder, await response.json());
     status('export-status', 'selectedSamplesDeleted');
     refresh();
   }, 'DELETE');
 });
 
-async function runAdminAction(path, loadingMessage, onSuccess, method = 'GET') {
+async function runAdminAction(path, loadingMessage, onSuccess, method = 'GET', payload) {
   if (byId('download-export').disabled) return;
   const key = byId('key');
   if (!key.value.trim()) {
@@ -734,9 +774,12 @@ async function runAdminAction(path, loadingMessage, onSuccess, method = 'GET') {
   updateExportControls();
   status('export-status', loadingMessage);
   try {
+    const headers = { Authorization: `Bearer ${key.value}` };
+    if (payload) headers['Content-Type'] = 'application/json';
     const response = await fetch(path, {
       method,
-      headers: { Authorization: `Bearer ${key.value}` },
+      headers,
+      body: payload ? JSON.stringify(payload) : undefined,
       signal: AbortSignal.timeout(30000),
     });
     if (response.status === 429) {

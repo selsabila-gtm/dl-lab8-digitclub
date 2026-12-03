@@ -166,12 +166,12 @@ function leaderboard(nickname, showAll) {
   return { leaders, hasMore, total, personalTotal, personalCounts };
 }
 
-async function readPayload(req, res) {
+async function readPayload(req, res, limit = 4096) {
   let size = 0;
   const chunks = [];
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 4096) {
+    if (size > limit) {
       problem(res, 413, 'sampleTooLarge', 'Sample is too large.');
       return null;
     }
@@ -355,8 +355,9 @@ function sampleFilter(params) {
 }
 
 function folderSelection(filter) {
-  const ids = db.prepare(`SELECT id FROM samples WHERE ${filter.column} = ? ORDER BY id`).all(filter.value);
-  return { total: ids.length, selection: digest(ids.map(({ id }) => id).join('\n')).toString('hex') };
+  const ids = db.prepare(`SELECT id FROM samples WHERE ${filter.column} = ? ORDER BY id`)
+    .all(filter.value).map(({ id }) => id);
+  return { ids, total: ids.length, selection: digest(ids.join('\n')).toString('hex') };
 }
 
 function samplePage(filter, page) {
@@ -419,6 +420,61 @@ function exportDataset(req, res, params) {
   if (filter && selection !== digest(rows.map(({ id }) => id).sort().join('\n')).toString('hex')) {
     return problem(res, 409, 'sampleFolderChanged', 'The folder changed. Reopen it and select the samples again.');
   }
+  return sendDataset(res, rows, filter);
+}
+
+async function manageSelection(req, res, params) {
+  if (!canExport(req, res)) return;
+  const filter = sampleFilter(params);
+  const page = Number(params.get('page') ?? 1);
+  if (!filter || !Number.isSafeInteger(page) || page < 1) {
+    return problem(res, 400, 'invalidSampleFolder', 'Choose a valid sample folder and page.');
+  }
+  const payload = await readPayload(req, res, 2_400_000);
+  if (!payload) return;
+  const { all, ids, selection } = payload;
+  if (typeof all !== 'boolean' || !Array.isArray(ids) || ids.length > 65_535 ||
+      ids.some(id => typeof id !== 'string' || !/^[\da-f]{32}$/.test(id)) ||
+      typeof selection !== 'string') {
+    return problem(res, 400, 'invalidSample', 'Invalid sample selection.');
+  }
+
+  const deleting = req.method === 'DELETE';
+  let rows;
+  let removedCount;
+  db.exec(deleting ? 'BEGIN IMMEDIATE' : 'BEGIN');
+  try {
+    const folder = folderSelection(filter);
+    const chosen = new Set(ids);
+    const matching = folder.ids.filter(id => chosen.has(id) !== all);
+    if (folder.selection !== selection || matching.length !== (all ? folder.total - chosen.size : chosen.size)) {
+      db.exec('ROLLBACK');
+      return problem(res, 409, 'sampleFolderChanged', 'The folder changed. Reopen it and select the samples again.');
+    }
+    if (matching.length === 0) {
+      db.exec('ROLLBACK');
+      return problem(res, 400, 'invalidSample', 'Select at least one sample.');
+    }
+    const where = `WHERE ${filter.column} = ? AND id IN (SELECT value FROM json_each(?))`;
+    const argumentsList = [filter.value, JSON.stringify(matching)];
+    if (deleting) {
+      removedCount = db.prepare(`DELETE FROM samples ${where}`).run(...argumentsList).changes;
+    } else {
+      rows = db.prepare(`
+        SELECT id, digit, nickname, hand, consent_accepted, source, created, pixels FROM samples
+        ${where} ORDER BY digit, created, id
+      `).all(...argumentsList);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK');
+    throw error;
+  }
+  if (deleting) return json(res, 200, { ...samplePage(filter, page), removedCount });
+  return sendDataset(res, rows, filter);
+}
+
+function sendDataset(res, rows, filter) {
   const files = [];
   const manifest = [];
   const labels = filter ? [...new Set(rows.map(({ digit }) => digit))] : Array.from({ length: 10 }, (_, digit) => digit);
@@ -461,6 +517,9 @@ createServer(async (req, res) => {
     if (req.method === 'GET' && pathname === '/api/export/status') return exportStatus(req, res);
     if (req.method === 'GET' && pathname === '/api/export/counts') return datasetCounts(req, res);
     if (req.method === 'GET' && pathname === '/api/export/nicknames') return nicknameFolders(req, res);
+    if (['POST', 'DELETE'].includes(req.method) && pathname === '/api/export/samples/selection') {
+      return await manageSelection(req, res, searchParams);
+    }
     if (['GET', 'DELETE'].includes(req.method) && pathname === '/api/export/samples') return manageSamples(req, res, searchParams);
     if (req.method === 'DELETE' && pathname.startsWith('/api/export/samples/')) {
       return manageSamples(req, res, searchParams, pathname.slice('/api/export/samples/'.length));
