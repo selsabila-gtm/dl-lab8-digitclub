@@ -335,41 +335,94 @@ function datasetCounts(req, res) {
   return json(res, 200, { counts });
 }
 
-function samplePage(digit, page) {
+function nicknameFolders(req, res) {
+  if (!canExport(req, res)) return;
+  const folders = db.prepare(`
+    SELECT nickname, count(*) AS count FROM samples
+    GROUP BY nickname COLLATE BINARY ORDER BY nickname COLLATE BINARY
+  `).all();
+  return json(res, 200, { folders });
+}
+
+function sampleFilter(params) {
+  const digit = params.get('digit');
+  const nickname = params.get('nickname');
+  if (nickname === null && digit !== null && /^[0-9]$/.test(digit)) {
+    return { column: 'digit', value: Number(digit) };
+  }
+  if (digit === null && validNickname(nickname)) return { column: 'nickname', value: nickname };
+  return null;
+}
+
+function folderSelection(filter) {
+  const ids = db.prepare(`SELECT id FROM samples WHERE ${filter.column} = ? ORDER BY id`).all(filter.value);
+  return { total: ids.length, selection: digest(ids.map(({ id }) => id).join('\n')).toString('hex') };
+}
+
+function samplePage(filter, page) {
   const limit = 24;
-  const total = db.prepare('SELECT count(*) AS count FROM samples WHERE digit = ?').get(digit).count;
+  const { total, selection } = folderSelection(filter);
   const pages = Math.max(1, Math.ceil(total / limit));
   const currentPage = Math.min(page, pages);
   const rows = db.prepare(`
-    SELECT id, nickname, created, pixels FROM samples WHERE digit = ?
+    SELECT id, digit, nickname, created, pixels FROM samples WHERE ${filter.column} = ?
     ORDER BY created DESC, id DESC LIMIT ? OFFSET ?
-  `).all(digit, limit, (currentPage - 1) * limit);
-  const samples = rows.map(({ id, nickname, created, pixels }) => ({
-    id, nickname, created, image: png(pixels).toString('base64'),
+  `).all(filter.value, limit, (currentPage - 1) * limit);
+  const samples = rows.map(({ id, digit, nickname, created, pixels }) => ({
+    id, digit, nickname, created, image: png(pixels).toString('base64'),
   }));
-  return { digit, samples, total, page: currentPage, pages };
+  return { samples, total, selection, page: currentPage, pages };
 }
 
 function manageSamples(req, res, params, id) {
   if (!canExport(req, res)) return;
-  const label = params.get('digit');
+  const filter = sampleFilter(params);
   const page = Number(params.get('page') ?? 1);
-  if (label === null || !/^[0-9]$/.test(label) || !Number.isSafeInteger(page) || page < 1) {
-    return problem(res, 400, 'invalidDigit', 'Choose a valid digit and page.');
+  if (!filter || !Number.isSafeInteger(page) || page < 1) {
+    return problem(res, 400, 'invalidSampleFolder', 'Choose a valid sample folder and page.');
   }
-  const digit = Number(label);
-  if (id === undefined) return json(res, 200, samplePage(digit, page));
-  if (!/^[\da-f]{32}$/.test(id)) return problem(res, 400, 'invalidSample', 'Invalid sample ID.');
-  const { changes } = db.prepare('DELETE FROM samples WHERE id = ? AND digit = ?').run(id, digit);
-  return json(res, 200, { ...samplePage(digit, page), removed: changes === 1 });
+  if (req.method === 'GET') return json(res, 200, samplePage(filter, page));
+  if (id !== undefined) {
+    if (!/^[\da-f]{32}$/.test(id)) return problem(res, 400, 'invalidSample', 'Invalid sample ID.');
+    const { changes } = db.prepare(`DELETE FROM samples WHERE id = ? AND ${filter.column} = ?`).run(id, filter.value);
+    return json(res, 200, { ...samplePage(filter, page), removed: changes === 1 });
+  }
+
+  const selection = params.get('selection');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (selection !== folderSelection(filter).selection) {
+      db.exec('ROLLBACK');
+      return problem(res, 409, 'sampleFolderChanged', 'The folder changed. Reopen it and select the samples again.');
+    }
+    const { changes } = db.prepare(`DELETE FROM samples WHERE ${filter.column} = ?`).run(filter.value);
+    db.exec('COMMIT');
+    return json(res, 200, { ...samplePage(filter, 1), removedCount: changes });
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK');
+    throw error;
+  }
 }
 
-function exportDataset(req, res) {
+function exportDataset(req, res, params) {
   if (!canExport(req, res)) return;
-  const rows = db.prepare('SELECT id, digit, nickname, hand, consent_accepted, source, created, pixels FROM samples ORDER BY digit, created, id').all();
+  const filter = sampleFilter(params);
+  const selection = params.get('selection');
+  if (!filter && (params.has('digit') || params.has('nickname') || params.has('selection'))) {
+    return problem(res, 400, 'invalidSampleFolder', 'Choose a valid sample folder.');
+  }
+  const rows = db.prepare(`
+    SELECT id, digit, nickname, hand, consent_accepted, source, created, pixels FROM samples
+    ${filter ? `WHERE ${filter.column} = ?` : ''}
+    ORDER BY digit, created, id
+  `).all(...(filter ? [filter.value] : []));
+  if (filter && selection !== digest(rows.map(({ id }) => id).sort().join('\n')).toString('hex')) {
+    return problem(res, 409, 'sampleFolderChanged', 'The folder changed. Reopen it and select the samples again.');
+  }
   const files = [];
   const manifest = [];
-  for (let digit = 0; digit < 10; digit++) files.push([`${digit}/`, Buffer.alloc(0)]);
+  const labels = filter ? [...new Set(rows.map(({ digit }) => digit))] : Array.from({ length: 10 }, (_, digit) => digit);
+  for (const digit of labels) files.push([`${digit}/`, Buffer.alloc(0)]);
   for (const { id, digit, nickname, hand, consent_accepted, source, created, pixels } of rows) {
     const path = `${digit}/${id}.png`;
     files.push([path, png(pixels)]);
@@ -379,9 +432,11 @@ function exportDataset(req, res) {
   files.push(['manifest.json', Buffer.from(JSON.stringify(manifest, null, 2))]);
   if (files.length > 65535) return problem(res, 422, 'exportLimit', 'Dataset exceeds the ZIP export limit.');
   const archive = zip(files);
+  const filename = filter?.column === 'digit' ? `digit-club-digit-${filter.value}.zip`
+    : filter ? 'digit-club-nickname.zip' : 'digit-club-dataset.zip';
   res.writeHead(200, {
     'Content-Type': 'application/zip',
-    'Content-Disposition': 'attachment; filename="digit-club-dataset.zip"',
+    'Content-Disposition': `attachment; filename="${filename}"`,
     'Cache-Control': 'no-store',
   });
   res.end(archive);
@@ -402,10 +457,11 @@ createServer(async (req, res) => {
     }
     if (req.method === 'POST' && pathname === '/api/samples') return await submit(req, res, searchParams.get('all') === '1');
     if (req.method === 'POST' && pathname === '/api/contributor/rename') return await renameContributor(req, res);
-    if (req.method === 'GET' && pathname === '/api/export') return exportDataset(req, res);
+    if (req.method === 'GET' && pathname === '/api/export') return exportDataset(req, res, searchParams);
     if (req.method === 'GET' && pathname === '/api/export/status') return exportStatus(req, res);
     if (req.method === 'GET' && pathname === '/api/export/counts') return datasetCounts(req, res);
-    if (req.method === 'GET' && pathname === '/api/export/samples') return manageSamples(req, res, searchParams);
+    if (req.method === 'GET' && pathname === '/api/export/nicknames') return nicknameFolders(req, res);
+    if (['GET', 'DELETE'].includes(req.method) && pathname === '/api/export/samples') return manageSamples(req, res, searchParams);
     if (req.method === 'DELETE' && pathname.startsWith('/api/export/samples/')) {
       return manageSamples(req, res, searchParams, pathname.slice('/api/export/samples/'.length));
     }

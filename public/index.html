@@ -153,9 +153,18 @@
         <div class="section-head">
           <h3 id="dataset-browser-title" data-i18n="digitFolders">Digit folders</h3>
           <span id="sample-folder-total" class="folder-total" data-i18n-label="folderSampleCount" aria-label="Samples in this folder" hidden></span>
-          <button type="button" class="text-button" id="back-to-folders" data-i18n="digitFolders" hidden>Digit folders</button>
+          <button type="button" class="text-button" id="back-to-folders" data-i18n="backToFolders" hidden>Back to folders</button>
+        </div>
+        <div class="mode" id="sample-folder-modes" role="group" aria-label="Browse samples" data-i18n-label="browseSamples">
+          <button type="button" id="folders-by-digit" aria-pressed="true" data-i18n="browseByDigit">By digit</button>
+          <button type="button" id="folders-by-nickname" aria-pressed="false" data-i18n="browseByNickname">By nickname</button>
         </div>
         <div id="sample-folders" class="sample-folders"></div>
+        <div id="sample-bulk-actions" class="sample-bulk-actions" hidden>
+          <label><input type="checkbox" id="select-sample-folder"> <span data-i18n="selectAllSamples">Select all in this folder</span></label>
+          <button type="button" class="quiet" id="export-selected-samples" data-i18n="exportSelectedSamples" disabled>Export selected</button>
+          <button type="button" class="quiet sample-delete" id="delete-selected-samples" data-i18n="deleteSelectedSamples" disabled>Delete selected</button>
+        </div>
         <ul id="sample-gallery" class="sample-gallery" role="list" hidden></ul>
         <p id="sample-empty" data-i18n="emptyFolder" hidden>This folder is empty.</p>
         <div id="sample-pages" class="actions sample-pages" hidden>

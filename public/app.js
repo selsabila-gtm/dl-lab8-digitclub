@@ -28,13 +28,14 @@ let exportCheckFailed = false;
 let exportCooldownUntil = 0;
 let exportCooldownTimer;
 let galleryPage;
+let folderMode = 'digit';
 let latestRequest = 0;
 
-function translate(key, digit) {
+function translate(key, value) {
   if (!key) return '';
   const dictionary = translations[language];
   const message = Object.hasOwn(dictionary, key) ? dictionary[key] : dictionary.requestFailed;
-  return digit === undefined ? message : message.replace('{digit}', digit);
+  return value === undefined ? message : message.replace(/\{(?:digit|count)\}/, value);
 }
 
 function setText(element, key) {
@@ -556,45 +557,67 @@ function clearSampleBrowser() {
   byId('sample-folders').replaceChildren();
   byId('sample-gallery').replaceChildren();
   galleryPage = undefined;
+  byId('select-sample-folder').checked = false;
+  updateBulkActions();
 }
 
-function showFolders(counts) {
+function showFolders(mode, entries) {
   galleryPage = undefined;
+  folderMode = mode;
   const folders = byId('sample-folders');
-  folders.replaceChildren(...counts.map((count, digit) => {
+  folders.replaceChildren(...entries.map(({ value, count }) => {
     const button = document.createElement('button');
     button.type = 'button';
     const icon = document.createElement('span');
     icon.className = 'folder-icon';
     icon.setAttribute('aria-hidden', 'true');
-    const label = document.createElement('span');
-    label.dataset.digit = digit;
-    setText(label, 'digitLabel');
-    const value = document.createElement('b');
-    value.textContent = count;
-    button.append(icon, label, value);
-    button.addEventListener('click', () => openSamplePage(digit, 1));
+    const label = document.createElement(mode === 'digit' ? 'span' : 'bdi');
+    if (mode === 'digit') {
+      label.dataset.digit = value;
+      setText(label, 'digitLabel');
+    } else {
+      label.textContent = value;
+    }
+    const quantity = document.createElement('b');
+    quantity.textContent = count;
+    button.append(icon, label, quantity);
+    button.addEventListener('click', () => openSamplePage({ mode, value }, 1));
     return button;
   }));
-  setText(byId('dataset-browser-title'), 'digitFolders');
+  setText(byId('dataset-browser-title'), mode === 'digit' ? 'digitFolders' : 'nicknameFolders');
+  byId('folders-by-digit').setAttribute('aria-pressed', mode === 'digit');
+  byId('folders-by-nickname').setAttribute('aria-pressed', mode === 'nickname');
+  byId('sample-folder-modes').hidden = false;
   folders.hidden = false;
   byId('sample-gallery').hidden = true;
   byId('sample-gallery').replaceChildren();
-  byId('sample-empty').hidden = true;
+  setText(byId('sample-empty'), 'noNicknameFolders');
+  byId('sample-empty').hidden = entries.length > 0;
   byId('sample-pages').hidden = true;
   byId('sample-folder-total').hidden = true;
   byId('back-to-folders').hidden = true;
   byId('dataset-browser').hidden = false;
+  byId('select-sample-folder').checked = false;
+  updateBulkActions();
 }
 
-function showSamplePage({ digit, samples, total, page, pages }) {
-  galleryPage = { digit, page };
+function showSamplePage(folder, { samples, total, selection, page, pages }) {
+  if (galleryPage?.folder !== folder || galleryPage?.selection !== selection) {
+    byId('select-sample-folder').checked = false;
+  }
+  galleryPage = { folder, page, total, selection };
   const title = byId('dataset-browser-title');
-  title.dataset.digit = digit;
-  setText(title, 'digitLabel');
+  if (folder.mode === 'digit') {
+    title.dataset.digit = folder.value;
+    setText(title, 'digitLabel');
+  } else {
+    delete title.dataset.i18n;
+    title.textContent = folder.value;
+  }
   byId('sample-folder-total').textContent = total;
   byId('sample-folder-total').hidden = false;
   byId('sample-folders').hidden = true;
+  byId('sample-folder-modes').hidden = true;
   byId('back-to-folders').hidden = false;
   const gallery = byId('sample-gallery');
   const dateFormat = new Intl.DateTimeFormat(language, { dateStyle: 'short', timeStyle: 'short' });
@@ -602,7 +625,10 @@ function showSamplePage({ digit, samples, total, page, pages }) {
     const item = document.createElement('li');
     const image = document.createElement('img');
     image.src = `data:image/png;base64,${sample.image}`;
-    image.alt = translate('digitLabel', digit);
+    image.alt = translate('digitLabel', sample.digit);
+    const label = document.createElement('span');
+    label.dataset.digit = sample.digit;
+    setText(label, 'digitLabel');
     const name = document.createElement('bdi');
     name.textContent = sample.nickname;
     const time = document.createElement('time');
@@ -613,41 +639,88 @@ function showSamplePage({ digit, samples, total, page, pages }) {
     remove.className = 'text-button sample-delete';
     setText(remove, 'deleteSample');
     remove.addEventListener('click', () => {
-      if (window.confirm(translate('confirmSampleDelete'))) openSamplePage(digit, page, sample.id);
+      if (window.confirm(translate('confirmSampleDelete'))) openSamplePage(folder, page, sample.id);
     });
-    item.append(image, name, time, remove);
+    item.append(image);
+    if (folder.mode === 'nickname') item.append(label);
+    item.append(name, time, remove);
     return item;
   }));
   gallery.hidden = samples.length === 0;
+  setText(byId('sample-empty'), 'emptyFolder');
   byId('sample-empty').hidden = samples.length > 0;
   byId('sample-page-number').textContent = `${page} / ${pages}`;
   byId('sample-pages').hidden = pages <= 1;
   byId('previous-sample-page').disabled = page <= 1;
   byId('next-sample-page').disabled = page >= pages;
+  updateBulkActions();
 }
 
-function openFolders() {
-  return runAdminAction('/api/export/counts', 'loadingSamples', async response => {
-    const { counts } = await response.json();
-    showFolders(counts);
+function openFolders(mode = 'digit') {
+  return runAdminAction(mode === 'digit' ? '/api/export/counts' : '/api/export/nicknames', 'loadingSamples', async response => {
+    const { counts, folders } = await response.json();
+    const entries = mode === 'digit' ? counts.map((count, value) => ({ value, count }))
+      : folders.map(({ nickname, count }) => ({ value: nickname, count }));
+    showFolders(mode, entries);
     status('export-status', '');
   });
 }
 
-function openSamplePage(digit, page, id) {
-  const query = new URLSearchParams({ digit, page });
+function openSamplePage(folder, page, id) {
+  const query = new URLSearchParams({ [folder.mode]: folder.value, page });
   const path = id ? `/api/export/samples/${id}?${query}` : `/api/export/samples?${query}`;
   return runAdminAction(path, id ? 'deletingSample' : 'loadingSamples', async response => {
     const data = await response.json();
-    showSamplePage(data);
+    showSamplePage(folder, data);
     status('export-status', id ? (data.removed ? 'sampleDeleted' : 'sampleAlreadyRemoved') : '');
     if (id) refresh();
   }, id ? 'DELETE' : 'GET');
 }
 
-byId('back-to-folders').addEventListener('click', openFolders);
-byId('previous-sample-page').addEventListener('click', () => openSamplePage(galleryPage.digit, galleryPage.page - 1));
-byId('next-sample-page').addEventListener('click', () => openSamplePage(galleryPage.digit, galleryPage.page + 1));
+function updateBulkActions() {
+  const hasSamples = galleryPage?.total > 0;
+  const selected = hasSamples && byId('select-sample-folder').checked;
+  byId('sample-bulk-actions').hidden = !hasSamples;
+  byId('export-selected-samples').disabled = !selected;
+  byId('delete-selected-samples').disabled = !selected;
+}
+
+async function downloadArchive(response) {
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = response.headers.get('Content-Disposition')?.match(/filename="([\w.-]+)"/)?.[1]
+    || 'digit-club-dataset.zip';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+byId('folders-by-digit').addEventListener('click', () => openFolders('digit'));
+byId('folders-by-nickname').addEventListener('click', () => openFolders('nickname'));
+byId('back-to-folders').addEventListener('click', () => openFolders(folderMode));
+byId('previous-sample-page').addEventListener('click', () => openSamplePage(galleryPage.folder, galleryPage.page - 1));
+byId('next-sample-page').addEventListener('click', () => openSamplePage(galleryPage.folder, galleryPage.page + 1));
+byId('select-sample-folder').addEventListener('change', updateBulkActions);
+byId('export-selected-samples').addEventListener('click', () => {
+  if (byId('export-selected-samples').disabled) return;
+  const { folder, selection } = galleryPage;
+  const query = new URLSearchParams({ [folder.mode]: folder.value, selection });
+  return runAdminAction(`/api/export?${query}`, 'preparingZip', async response => {
+    await downloadArchive(response);
+    status('export-status', '');
+  });
+});
+byId('delete-selected-samples').addEventListener('click', () => {
+  if (byId('delete-selected-samples').disabled) return;
+  const { folder, selection, total } = galleryPage;
+  if (!window.confirm(translate('confirmFolderDelete', total))) return;
+  const query = new URLSearchParams({ [folder.mode]: folder.value, selection });
+  return runAdminAction(`/api/export/samples?${query}`, 'deletingSelectedSamples', async response => {
+    showSamplePage(folder, await response.json());
+    status('export-status', 'selectedSamplesDeleted');
+    refresh();
+  }, 'DELETE');
+});
 
 async function runAdminAction(path, loadingMessage, onSuccess, method = 'GET') {
   if (byId('download-export').disabled) return;
@@ -689,12 +762,7 @@ byId('export-form').addEventListener('submit', event => {
     return openFolders();
   }
   return runAdminAction('/api/export', 'preparingZip', async response => {
-    const url = URL.createObjectURL(await response.blob());
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'digit-club-dataset.zip';
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    await downloadArchive(response);
     exportDialog.close();
   });
 });
