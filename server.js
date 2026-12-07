@@ -5,8 +5,12 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { crc32, deflateSync } from 'node:zlib';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { setImmediate as yieldToServer } from 'node:timers/promises';
 
 const directory = process.env.DATA_DIR || process.env.RAILWAY_VOLUME_MOUNT_PATH || 'data';
+const databasePath = join(directory, 'digits.sqlite');
 const adminKey = process.env.ADMIN_KEY;
 const onRailway = Boolean(process.env.RAILWAY_ENVIRONMENT_ID);
 const maxExportFailures = 5;
@@ -14,7 +18,7 @@ const exportAttemptWindow = 15 * 60 * 1000;
 const maxExportCooldown = 24 * 60 * 60 * 1000;
 const exportHistoryWindow = 24 * 60 * 60 * 1000;
 mkdirSync(directory, { recursive: true });
-const db = new DatabaseSync(join(directory, 'digits.sqlite'));
+const db = new DatabaseSync(databasePath);
 db.exec(`
   PRAGMA journal_mode=WAL;
   PRAGMA busy_timeout=5000;
@@ -104,10 +108,10 @@ function png(pixels) {
   ]);
 }
 
-function zip(files) {
-  const records = [];
+async function* zip(files) {
   const index = [];
   let offset = 0;
+  let count = 0;
   for (const [path, data] of files) {
     const name = Buffer.from(path);
     const crc = crc32(data);
@@ -129,17 +133,20 @@ function zip(files) {
     entry.writeUInt32LE(data.length, 24);
     entry.writeUInt16LE(name.length, 28);
     entry.writeUInt32LE(offset, 42);
-    records.push(local, name, data);
     index.push(entry, name);
     offset += local.length + name.length + data.length;
+    count++;
+    yield Buffer.concat([local, name, data]);
+    if (count % 64 === 0) await yieldToServer();
   }
   const end = Buffer.alloc(22);
   end.writeUInt32LE(0x06054b50);
-  end.writeUInt16LE(files.length, 8);
-  end.writeUInt16LE(files.length, 10);
+  end.writeUInt16LE(count, 8);
+  end.writeUInt16LE(count, 10);
   end.writeUInt32LE(index.reduce((sum, item) => sum + item.length, 0), 12);
   end.writeUInt32LE(offset, 16);
-  return Buffer.concat([...records, ...index, end]);
+  yield Buffer.concat(index);
+  yield end;
 }
 
 function leaderboard(nickname, showAll) {
@@ -354,8 +361,8 @@ function sampleFilter(params) {
   return null;
 }
 
-function folderSelection(filter) {
-  const ids = db.prepare(`SELECT id FROM samples WHERE ${filter.column} = ? ORDER BY id`)
+function folderSelection(filter, connection = db) {
+  const ids = connection.prepare(`SELECT id FROM samples WHERE ${filter.column} = ? ORDER BY id`)
     .all(filter.value).map(({ id }) => id);
   return { ids, total: ids.length, selection: digest(ids.join('\n')).toString('hex') };
 }
@@ -405,22 +412,48 @@ function manageSamples(req, res, params, id) {
   }
 }
 
-function exportDataset(req, res, params) {
+async function exportDataset(req, res, params) {
   if (!canExport(req, res)) return;
   const filter = sampleFilter(params);
   const selection = params.get('selection');
   if (!filter && (params.has('digit') || params.has('nickname') || params.has('selection'))) {
     return problem(res, 400, 'invalidSampleFolder', 'Choose a valid sample folder.');
   }
-  const rows = db.prepare(`
-    SELECT id, digit, nickname, hand, consent_accepted, source, created, pixels FROM samples
-    ${filter ? `WHERE ${filter.column} = ?` : ''}
-    ORDER BY digit, created, id
-  `).all(...(filter ? [filter.value] : []));
-  if (filter && selection !== digest(rows.map(({ id }) => id).sort().join('\n')).toString('hex')) {
-    return problem(res, 409, 'sampleFolderChanged', 'The folder changed. Reopen it and select the samples again.');
+  const snapshot = openExportSnapshot();
+  try {
+    if (filter && selection !== folderSelection(filter, snapshot).selection) {
+      return problem(res, 409, 'sampleFolderChanged', 'The folder changed. Reopen it and select the samples again.');
+    }
+    const where = filter ? `WHERE ${filter.column} = ?` : '';
+    return await sendDataset(res, snapshot, filter, where, filter ? [filter.value] : []);
+  } finally {
+    snapshot.close();
   }
-  return sendDataset(res, rows, filter);
+}
+
+function openExportSnapshot() {
+  const connection = new DatabaseSync(databasePath, { readOnly: true });
+  try {
+    connection.exec('PRAGMA busy_timeout = 5000; BEGIN');
+    return connection;
+  } catch (error) {
+    connection.close();
+    throw error;
+  }
+}
+
+function resolveSelectedSamples(res, folder, { all, ids, selection }) {
+  const chosen = new Set(ids);
+  const matching = folder.ids.filter(id => chosen.has(id) !== all);
+  if (folder.selection !== selection || matching.length !== (all ? folder.total - chosen.size : chosen.size)) {
+    problem(res, 409, 'sampleFolderChanged', 'The folder changed. Reopen it and select the samples again.');
+    return null;
+  }
+  if (matching.length === 0) {
+    problem(res, 400, 'invalidSample', 'Select at least one sample.');
+    return null;
+  }
+  return matching;
 }
 
 async function manageSelection(req, res, params) {
@@ -439,55 +472,58 @@ async function manageSelection(req, res, params) {
     return problem(res, 400, 'invalidSample', 'Invalid sample selection.');
   }
 
-  const deleting = req.method === 'DELETE';
-  let rows;
-  let removedCount;
-  db.exec(deleting ? 'BEGIN IMMEDIATE' : 'BEGIN');
+  const where = `WHERE ${filter.column} = ? AND id IN (SELECT value FROM json_each(?))`;
+  if (req.method === 'POST') {
+    const snapshot = openExportSnapshot();
+    try {
+      const matching = resolveSelectedSamples(res, folderSelection(filter, snapshot), payload);
+      if (matching) return await sendDataset(res, snapshot, filter, where, [filter.value, JSON.stringify(matching)]);
+      return;
+    } finally {
+      snapshot.close();
+    }
+  }
+
+  db.exec('BEGIN IMMEDIATE');
   try {
-    const folder = folderSelection(filter);
-    const chosen = new Set(ids);
-    const matching = folder.ids.filter(id => chosen.has(id) !== all);
-    if (folder.selection !== selection || matching.length !== (all ? folder.total - chosen.size : chosen.size)) {
+    const matching = resolveSelectedSamples(res, folderSelection(filter), payload);
+    if (!matching) {
       db.exec('ROLLBACK');
-      return problem(res, 409, 'sampleFolderChanged', 'The folder changed. Reopen it and select the samples again.');
+      return;
     }
-    if (matching.length === 0) {
-      db.exec('ROLLBACK');
-      return problem(res, 400, 'invalidSample', 'Select at least one sample.');
-    }
-    const where = `WHERE ${filter.column} = ? AND id IN (SELECT value FROM json_each(?))`;
-    const argumentsList = [filter.value, JSON.stringify(matching)];
-    if (deleting) {
-      removedCount = db.prepare(`DELETE FROM samples ${where}`).run(...argumentsList).changes;
-    } else {
-      rows = db.prepare(`
-        SELECT id, digit, nickname, hand, consent_accepted, source, created, pixels FROM samples
-        ${where} ORDER BY digit, created, id
-      `).all(...argumentsList);
-    }
+    const { changes } = db.prepare(`DELETE FROM samples ${where}`).run(filter.value, JSON.stringify(matching));
     db.exec('COMMIT');
+    return json(res, 200, { ...samplePage(filter, page), removedCount: changes });
   } catch (error) {
     if (db.isTransaction) db.exec('ROLLBACK');
     throw error;
   }
-  if (deleting) return json(res, 200, { ...samplePage(filter, page), removedCount });
-  return sendDataset(res, rows, filter);
 }
 
-function sendDataset(res, rows, filter) {
-  const files = [];
+function* datasetFiles(rows, labels) {
   const manifest = [];
-  const labels = filter ? [...new Set(rows.map(({ digit }) => digit))] : Array.from({ length: 10 }, (_, digit) => digit);
-  for (const digit of labels) files.push([`${digit}/`, Buffer.alloc(0)]);
+  for (const digit of labels) yield [`${digit}/`, Buffer.alloc(0)];
   for (const { id, digit, nickname, hand, consent_accepted, source, created, pixels } of rows) {
     const path = `${digit}/${id}.png`;
-    files.push([path, png(pixels)]);
+    yield [path, png(pixels)];
     const consentAccepted = consent_accepted === null ? null : consent_accepted === 1;
     manifest.push({ id, path, digit, nickname, hand, consentAccepted, source, created });
   }
-  files.push(['manifest.json', Buffer.from(JSON.stringify(manifest, null, 2))]);
-  if (files.length > 65535) return problem(res, 422, 'exportLimit', 'Dataset exceeds the ZIP export limit.');
-  const archive = zip(files);
+  yield ['manifest.json', Buffer.from(JSON.stringify(manifest, null, 2))];
+}
+
+async function sendDataset(res, snapshot, filter, where, parameters) {
+  const stats = snapshot.prepare(`SELECT digit, count(*) AS count FROM samples ${where} GROUP BY digit ORDER BY digit`)
+    .all(...parameters);
+  const count = stats.reduce((sum, row) => sum + row.count, 0);
+  const labels = filter ? stats.map(row => row.digit) : Array.from({ length: 10 }, (_, digit) => digit);
+  if (count + labels.length + 1 > 65_535) {
+    return problem(res, 422, 'exportLimit', 'Dataset exceeds the ZIP export limit.');
+  }
+  const rows = snapshot.prepare(`
+    SELECT id, digit, nickname, hand, consent_accepted, source, created, pixels FROM samples
+    ${where} ORDER BY digit, created, id
+  `).iterate(...parameters);
   const filename = filter?.column === 'digit' ? `digit-club-digit-${filter.value}.zip`
     : filter ? 'digit-club-nickname.zip' : 'digit-club-dataset.zip';
   res.writeHead(200, {
@@ -495,7 +531,12 @@ function sendDataset(res, rows, filter) {
     'Content-Disposition': `attachment; filename="${filename}"`,
     'Cache-Control': 'no-store',
   });
-  res.end(archive);
+  res.flushHeaders();
+  try {
+    await pipeline(Readable.from(zip(datasetFiles(rows, labels)), { objectMode: false }), res);
+  } catch (error) {
+    if (error.code !== 'ERR_STREAM_PREMATURE_CLOSE') throw error;
+  }
 }
 
 createServer(async (req, res) => {
@@ -513,7 +554,7 @@ createServer(async (req, res) => {
     }
     if (req.method === 'POST' && pathname === '/api/samples') return await submit(req, res, searchParams.get('all') === '1');
     if (req.method === 'POST' && pathname === '/api/contributor/rename') return await renameContributor(req, res);
-    if (req.method === 'GET' && pathname === '/api/export') return exportDataset(req, res, searchParams);
+    if (req.method === 'GET' && pathname === '/api/export') return await exportDataset(req, res, searchParams);
     if (req.method === 'GET' && pathname === '/api/export/status') return exportStatus(req, res);
     if (req.method === 'GET' && pathname === '/api/export/counts') return datasetCounts(req, res);
     if (req.method === 'GET' && pathname === '/api/export/nicknames') return nicknameFolders(req, res);

@@ -771,6 +771,7 @@ async function runAdminAction(path, loadingMessage, onSuccess, method = 'GET', p
     return;
   }
   exporting = true;
+  const downloading = loadingMessage === 'preparingZip';
   updateExportControls();
   status('export-status', loadingMessage);
   try {
@@ -780,7 +781,7 @@ async function runAdminAction(path, loadingMessage, onSuccess, method = 'GET', p
       method,
       headers,
       body: payload ? JSON.stringify(payload) : undefined,
-      signal: AbortSignal.timeout(30000),
+      signal: AbortSignal.timeout(downloading ? 5 * 60 * 1000 : 30 * 1000),
     });
     if (response.status === 429) {
       const seconds = Number(response.headers.get('Retry-After')) || 900;
@@ -789,10 +790,16 @@ async function runAdminAction(path, loadingMessage, onSuccess, method = 'GET', p
       return;
     }
     if (response.status === 401 || response.status === 503) clearSampleBrowser();
-    if (!response.ok) throw new Error((await response.json()).code || 'requestFailed');
+    if (!response.ok) {
+      const data = await response.json().catch(() => null);
+      throw new Error(data?.code || (downloading ? 'exportInterrupted' : 'requestFailed'));
+    }
     await onSuccess(response);
   } catch (error) {
-    status('export-status', error.message, true);
+    let message = error.message;
+    if (downloading && error.name === 'TimeoutError') message = 'exportTimedOut';
+    else if (downloading && error.name === 'TypeError') message = 'exportInterrupted';
+    status('export-status', message, true);
   } finally {
     exporting = false;
     updateExportControls();
