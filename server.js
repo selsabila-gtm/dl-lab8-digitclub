@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { crc32, deflateSync } from 'node:zlib';
@@ -17,6 +17,8 @@ const maxExportFailures = 5;
 const exportAttemptWindow = 15 * 60 * 1000;
 const maxExportCooldown = 24 * 60 * 60 * 1000;
 const exportHistoryWindow = 24 * 60 * 60 * 1000;
+const downloadTickets = new Map();
+const downloadTicketLifetime = 120_000;
 mkdirSync(directory, { recursive: true });
 const db = new DatabaseSync(databasePath);
 db.exec(`
@@ -425,7 +427,8 @@ async function exportDataset(req, res, params) {
       return problem(res, 409, 'sampleFolderChanged', 'The folder changed. Reopen it and select the samples again.');
     }
     const where = filter ? `WHERE ${filter.column} = ?` : '';
-    return await sendDataset(res, snapshot, filter, where, filter ? [filter.value] : []);
+    const parameters = filter ? [filter.value] : [];
+    return await sendDataset(res, snapshot, filter, where, parameters, req.method === 'POST' ? req : null);
   } finally {
     snapshot.close();
   }
@@ -477,7 +480,8 @@ async function manageSelection(req, res, params) {
     const snapshot = openExportSnapshot();
     try {
       const matching = resolveSelectedSamples(res, folderSelection(filter, snapshot), payload);
-      if (matching) return await sendDataset(res, snapshot, filter, where, [filter.value, JSON.stringify(matching)]);
+      if (matching) return await sendDataset(res, snapshot, filter, where, [filter.value, JSON.stringify(matching)],
+        params.get('download') === '1' ? req : null);
       return;
     } finally {
       snapshot.close();
@@ -512,13 +516,26 @@ function* datasetFiles(rows, labels) {
   yield ['manifest.json', Buffer.from(JSON.stringify(manifest, null, 2))];
 }
 
-async function sendDataset(res, snapshot, filter, where, parameters) {
+async function sendDataset(res, snapshot, filter, where, parameters, ticketRequest = null) {
   const stats = snapshot.prepare(`SELECT digit, count(*) AS count FROM samples ${where} GROUP BY digit ORDER BY digit`)
     .all(...parameters);
   const count = stats.reduce((sum, row) => sum + row.count, 0);
   const labels = filter ? stats.map(row => row.digit) : Array.from({ length: 10 }, (_, digit) => digit);
   if (count + labels.length + 1 > 65_535) {
     return problem(res, 422, 'exportLimit', 'Dataset exceeds the ZIP export limit.');
+  }
+  if (ticketRequest) {
+    const now = Date.now();
+    for (const [token, ticket] of downloadTickets) {
+      if (ticket.expires <= now) downloadTickets.delete(token);
+    }
+    const token = randomBytes(32).toString('hex');
+    downloadTickets.set(token, {
+      expires: now + downloadTicketLifetime,
+      client: exportClient(ticketRequest),
+      filter, where, parameters,
+    });
+    return json(res, 200, { download: `/api/export/download/${token}` });
   }
   const rows = snapshot.prepare(`
     SELECT id, digit, nickname, hand, consent_accepted, source, created, pixels FROM samples
@@ -539,6 +556,21 @@ async function sendDataset(res, snapshot, filter, where, parameters) {
   }
 }
 
+async function redeemDownload(req, res, token) {
+  const ticket = downloadTickets.get(token);
+  if (!ticket || ticket.expires <= Date.now() || ticket.client !== exportClient(req)) {
+    if (ticket?.expires <= Date.now()) downloadTickets.delete(token);
+    return problem(res, 404, 'downloadLinkExpired', 'This download link expired. Prepare the ZIP again.');
+  }
+  downloadTickets.delete(token);
+  const snapshot = openExportSnapshot();
+  try {
+    return await sendDataset(res, snapshot, ticket.filter, ticket.where, ticket.parameters);
+  } finally {
+    snapshot.close();
+  }
+}
+
 createServer(async (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' blob: data:; style-src 'self'; base-uri 'none'; frame-ancestors 'none'");
@@ -554,7 +586,10 @@ createServer(async (req, res) => {
     }
     if (req.method === 'POST' && pathname === '/api/samples') return await submit(req, res, searchParams.get('all') === '1');
     if (req.method === 'POST' && pathname === '/api/contributor/rename') return await renameContributor(req, res);
-    if (req.method === 'GET' && pathname === '/api/export') return await exportDataset(req, res, searchParams);
+    if (['GET', 'POST'].includes(req.method) && pathname === '/api/export') return await exportDataset(req, res, searchParams);
+    if (req.method === 'GET' && pathname.startsWith('/api/export/download/')) {
+      return await redeemDownload(req, res, pathname.slice('/api/export/download/'.length));
+    }
     if (req.method === 'GET' && pathname === '/api/export/status') return exportStatus(req, res);
     if (req.method === 'GET' && pathname === '/api/export/counts') return datasetCounts(req, res);
     if (req.method === 'GET' && pathname === '/api/export/nicknames') return nicknameFolders(req, res);

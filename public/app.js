@@ -549,10 +549,14 @@ byId('cancel-export').addEventListener('click', () => exportDialog.close());
 exportDialog.addEventListener('cancel', event => { if (exporting) event.preventDefault(); });
 exportDialog.addEventListener('close', () => {
   byId('key').value = '';
+  clearDownloadLink();
   clearSampleBrowser();
   updateExportControls();
 });
-byId('key').addEventListener('input', clearSampleBrowser);
+byId('key').addEventListener('input', () => {
+  clearSampleBrowser();
+  clearDownloadLink();
+});
 
 function clearSampleBrowser() {
   byId('dataset-browser').hidden = true;
@@ -720,19 +724,33 @@ function updateBulkActions() {
 function selectedSamplesRequest(loadingMessage, onSuccess, method) {
   const { folder, page, selection } = galleryPage;
   const query = new URLSearchParams({ [folder.mode]: folder.value, page });
+  if (method === 'POST') query.set('download', '1');
   const payload = { all: allSamplesSelected, ids: [...selectionIds], selection };
   return runAdminAction(`/api/export/samples/selection?${query}`, loadingMessage, onSuccess, method, payload);
 }
 
-async function downloadArchive(response) {
-  const url = URL.createObjectURL(await response.blob());
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = response.headers.get('Content-Disposition')?.match(/filename="([\w.-]+)"/)?.[1]
-    || 'digit-club-dataset.zip';
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+function clearDownloadLink() {
+  const link = byId('download-ready');
+  link.hidden = true;
+  link.removeAttribute('href');
 }
+
+async function showDownloadLink(response) {
+  const { download } = await response.json();
+  if (typeof download !== 'string' || !/^\/api\/export\/download\/[a-f0-9]{64}$/.test(download)) {
+    throw new Error('exportInterrupted');
+  }
+  const link = byId('download-ready');
+  link.href = download;
+  link.hidden = false;
+  status('export-status', 'zipReady');
+  link.focus();
+}
+
+byId('download-ready').addEventListener('click', () => {
+  setTimeout(clearDownloadLink, 0);
+  status('export-status', 'downloadStarted');
+});
 
 byId('folders-by-digit').addEventListener('click', () => openFolders('digit'));
 byId('folders-by-nickname').addEventListener('click', () => openFolders('nickname'));
@@ -746,10 +764,7 @@ byId('select-sample-folder').addEventListener('change', event => {
 });
 byId('export-selected-samples').addEventListener('click', () => {
   if (byId('export-selected-samples').disabled) return;
-  return selectedSamplesRequest('preparingZip', async response => {
-    await downloadArchive(response);
-    status('export-status', '');
-  }, 'POST');
+  return selectedSamplesRequest('preparingZip', showDownloadLink, 'POST');
 });
 byId('delete-selected-samples').addEventListener('click', () => {
   if (byId('delete-selected-samples').disabled) return;
@@ -771,6 +786,7 @@ async function runAdminAction(path, loadingMessage, onSuccess, method = 'GET', p
     return;
   }
   exporting = true;
+  clearDownloadLink();
   const downloading = loadingMessage === 'preparingZip';
   updateExportControls();
   status('export-status', loadingMessage);
@@ -781,7 +797,7 @@ async function runAdminAction(path, loadingMessage, onSuccess, method = 'GET', p
       method,
       headers,
       body: payload ? JSON.stringify(payload) : undefined,
-      signal: AbortSignal.timeout(downloading ? 5 * 60 * 1000 : 30 * 1000),
+      signal: AbortSignal.timeout(30_000),
     });
     if (response.status === 429) {
       const seconds = Number(response.headers.get('Retry-After')) || 900;
@@ -811,10 +827,7 @@ byId('export-form').addEventListener('submit', event => {
   if (event.submitter === byId('browse-dataset')) {
     return openFolders();
   }
-  return runAdminAction('/api/export', 'preparingZip', async response => {
-    await downloadArchive(response);
-    exportDialog.close();
-  });
+  return runAdminAction('/api/export', 'preparingZip', showDownloadLink, 'POST');
 });
 
 loadLanguage();
